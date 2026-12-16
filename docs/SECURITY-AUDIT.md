@@ -166,11 +166,102 @@ exhaustion on oversized constrained collections) and vitest 5. `npm audit`: 0.
 
 ## Known and accepted limits (updated)
 
-- The command deny-list remains a net, not a sandbox; path confinement is the
-  load-bearing control and `/panic` the backstop.
+- The command deny-list remains a net, not a sandbox; path confinement covers
+  file-editing tools only and `/panic` is the backstop. Superseded by the
+  2026-12-16 audit below, which corrects this limit.
 - `Read` is deliberately allowed outside the allowlist (owner-fixed destination).
+  This holds for the Telegram tools only; see the 2026-12-16 audit.
 - The IPC has no rate limit; a runaway local agent could spam your chat, never
   anyone else's.
 - First-tap-wins ownership: claim the bot immediately after the first launch.
 - Channel mode depends on a research-preview feature whose flag syntax may
   change; the fallback (inbox + `telegram_wait_reply`) does not.
+
+# Follow-up audit — 2026-12-16
+
+Whole-project review: two independent read-only reviewers (security; docs and
+dead code), `npm audit`, `knip`, `gitleaks` (tree and history: no leaks),
+`semgrep` (p/typescript, p/nodejs, p/javascript, p/secrets: one false positive,
+`res.sendFile`-style match on the IPC `sendFile` route, which goes through the
+allowlist) and a pattern scanner (its two "critical" hits were a comment and a
+`RegExp.exec`).
+
+## Findings
+
+### 8. CRITICAL — The daemon sat inside its own allowlist (fixed for file edits; shells best effort)
+
+The owner's allowlist contained the folder the bridge is installed in, so an
+`edit`/`full` session could rewrite `dist/security/hook.js`,
+`data/guardrails.json`, `config.json` or the audit log and turn the guardrail
+off. The install folder, `data/` and `config.json` are now protected paths:
+file edits there are blocked even inside the allowlist, and so are shell
+commands that name them or run from inside them (best effort for shells). The
+comparison expands Windows 8.3 short names, which the first version of this
+fix missed (`...\TELEGR~1\dist\security\hook.js` got through).
+
+### 9. HIGH — Shell commands are not confined (documented, open)
+
+The hook only applies the deny-list to `Bash`/`PowerShell`; it never confined
+their paths or network, and `WebFetch` is not matched. The README claimed the
+agent could not escape the allowlist or exfiltrate; that was false for shells in
+`full` mode and is now stated plainly. Claude Code's own sandbox is not
+available on native Windows; a low-privilege Windows user or a network
+allowlist would be the real fix.
+
+### 10. HIGH — The bot token went to whatever answered on 127.0.0.1:8081 (fixed)
+
+`localApiRoot` defaulted to the local Bot API address and was probed every
+30 s, so any local process listening there received the token. The local server
+is now off unless `localApiRoot` is set; `setup.ps1` sets it when it starts the
+container. Existing installs keep the value their `config.json` already has.
+
+### 11. MEDIUM — The hook failed open (fixed)
+
+Claude Code lets a tool run when its PreToolUse hook crashes, fails to start,
+times out or exits with anything but 2. The settings now carry
+`"onFailure": "block"`, the hook exits 2 on any error, and a write tool with no
+path is blocked.
+
+### 12. MEDIUM — Smaller gaps (fixed)
+
+- Spawned sessions also received `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` and
+  `TBM_IPC_TOKEN`; they are now stripped with `BOT_TOKEN`.
+- Question ids restarted at 1 with every daemon restart, so an old button could
+  answer a new question (a permission Allow included). Ids are now random and
+  buttons are removed when a question ends.
+- Permission prompts showed only the first 900 characters of a command. Long
+  inputs now show the start, the end and the total length, marked as truncated.
+- Swipe-replies were matched by message id alone, which is per chat; they are
+  now matched by chat and message id.
+- `/panic`, `/kill` and the turn timeout only killed `claude` itself; on
+  Windows they now end its whole process tree.
+- IPC: an instance id now only works with its own session's token, and only a
+  loopback `Host` without a browser `Origin` is accepted.
+- Uploads: a failed download is no longer saved, an existing file is never
+  overwritten, and a file reaches a topic's session only from the configured
+  group.
+- Deny-list: every abbreviation of `-EncodedCommand`, `Format-Volume`,
+  `Clear-Disk`, `Registry::` paths, `rm -rf ~`/`$HOME`, and killing the daemon
+  (`taskkill /im node.exe`, `Stop-Process -Name node`).
+- `/setgroup` could never work (every group update was dropped while no group
+  was set); only the owner's `/setgroup` now passes in that state.
+- `register-global-mcp --dry-run` created files and printed the token; it now
+  creates nothing and masks the token.
+
+### 13. INFO — Dependency advisories (fixed)
+
+`hono`, `@hono/node-server` and `cross-spawn` (pulled in by the MCP SDK, used by
+its HTTP transport and stdio client, neither of which runs here) had advisories;
+`npm audit fix` updated the lockfile. `npm audit`: 0.
+
+## Known and accepted limits (2026-12-16)
+
+- Shell commands run with the owner's rights and are only pattern-checked;
+  `full` mode is for trusted work (finding 9).
+- The protected-path check for shells matches path text; a command that builds
+  the path from pieces or variables gets past it. File-editing tools are checked
+  on the canonical path and are not affected.
+- The audit log is a plain file; it is write-protected from agent sessions,
+  not tamper-evident.
+- Reading is not hooked: any session can read `.env` and `data/bridge-token`.
+  Stripping secrets from the child environment is hygiene, not a control.

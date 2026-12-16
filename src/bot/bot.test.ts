@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Bot } from "grammy";
@@ -41,6 +41,8 @@ let turns: { session: Session; prompt: string }[];
 let instances: InstanceRegistry;
 let bridge: import("../ipc/protocol.js").TelegramBridge;
 let uploadFailuresRemaining = 0;
+/** Per-test override of the API stub: return a raw Bot API response, or undefined for the default. */
+let respond: ((method: string, payload: any) => unknown) | undefined;
 
 function baseConfig(): Config {
   return {
@@ -75,6 +77,8 @@ const fakeManager: ManagerLike = {
 function stubApi(target: Bot): void {
   target.api.config.use(async (_prev, method, payload) => {
     outgoing.push({ method, payload });
+    const custom = respond?.(method, payload);
+    if (custom !== undefined) return custom as any;
     if (method === "sendDocument" && uploadFailuresRemaining > 0) {
       uploadFailuresRemaining--;
       throw new Error("request to api.telegram.org failed, reason: write ECONNRESET");
@@ -85,14 +89,17 @@ function stubApi(target: Bot): void {
   });
 }
 
-function buildBot(manager: ManagerLike = fakeManager): { bot: Bot; bridge: typeof bridge } {
+function buildBot(
+  manager: ManagerLike = fakeManager,
+  pending = new PendingQuestions(),
+): { bot: Bot; bridge: typeof bridge } {
   const built = createBot({
     token: "1:TEST",
     getConfig: () => config,
     setConfig: (c) => (config = c),
     store,
     manager,
-    pending: new PendingQuestions(),
+    pending,
     startedAt: Date.now(),
     botInfo: BOT_INFO,
     instances,
@@ -112,14 +119,16 @@ beforeEach(() => {
   turns = [];
   instances = new InstanceRegistry();
   uploadFailuresRemaining = 0;
+  respond = undefined;
+  vi.unstubAllGlobals();
   const built = buildBot();
   bot = built.bot;
   bridge = built.bridge;
 });
 
-function afterEachCleanup() {
+afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
-}
+});
 
 function messageUpdate(text: string, fromId: number, chatId = fromId, threadId?: number): any {
   return {
@@ -160,12 +169,18 @@ function sent(method: string) {
   return outgoing.filter((o) => o.method === method);
 }
 
-function replyUpdate(text: string, replyToMessageId: number, fromId = OWNER): any {
-  const u = messageUpdate(text, fromId);
+function replyUpdate(
+  text: string,
+  replyToMessageId: number,
+  fromId = OWNER,
+  chatId = fromId,
+  threadId?: number,
+): any {
+  const u = messageUpdate(text, fromId, chatId, threadId);
   u.message.reply_to_message = {
     message_id: replyToMessageId,
     date: Math.floor(Date.now() / 1000),
-    chat: { id: fromId, type: "private" },
+    chat: u.message.chat,
     text: "earlier bot message",
   };
   return u;
@@ -176,7 +191,7 @@ const desktop = (label: string, cwd = "/x", push = false) => ({ label, cwd, sess
 describe("replying to a bridge session (FR-19 two-way)", () => {
   it("routes a swipe-reply to the session that sent that message", async () => {
     const inst = instances.register(desktop("fineract", "C:\\proj\\fineract"));
-    instances.claimMessage(500, inst.id);
+    instances.claimMessage(OWNER, 500, inst.id);
 
     await bot.handleUpdate(replyUpdate("dale, continua", 500));
 
@@ -188,66 +203,75 @@ describe("replying to a bridge session (FR-19 two-way)", () => {
     const ack = sent("sendMessage").at(-1)!.payload.text;
     expect(ack).toContain("fineract");
     expect(ack).toMatch(/queued/);
-    afterEachCleanup();
   });
 
   it("says when the session was waiting for it, or gets it pushed live", async () => {
     const waiting = instances.register(desktop("w"));
     instances.setPresence(waiting.id, { waiting: true });
-    instances.claimMessage(501, waiting.id);
+    instances.claimMessage(OWNER, 501, waiting.id);
     await bot.handleUpdate(replyUpdate("yes", 501));
     expect(sent("sendMessage").at(-1)!.payload.text).toMatch(/waiting/);
 
     const live = instances.register(desktop("l", "/l", true));
-    instances.claimMessage(502, live.id);
+    instances.claimMessage(OWNER, 502, live.id);
     await bot.handleUpdate(replyUpdate("go", 502));
     expect(sent("sendMessage").at(-1)!.payload.text).toMatch(/pushed/);
-    afterEachCleanup();
   });
 
   it("keeps two sessions separate", async () => {
     const a = instances.register(desktop("proj-a", "/a"));
     const b = instances.register(desktop("proj-b", "/b"));
-    instances.claimMessage(601, a.id);
-    instances.claimMessage(602, b.id);
+    instances.claimMessage(OWNER, 601, a.id);
+    instances.claimMessage(OWNER, 602, b.id);
 
     await bot.handleUpdate(replyUpdate("para A", 601));
     await bot.handleUpdate(replyUpdate("para B", 602));
 
     await expect(instances.waitForReply(a.id, 50)).resolves.toBe("para A");
     await expect(instances.waitForReply(b.id, 50)).resolves.toBe("para B");
-    afterEachCleanup();
   });
 
   it("tells you when a desktop session has already exited", async () => {
     const gone = instances.register(desktop("gone", "/g"));
-    instances.claimMessage(700, gone.id);
+    instances.claimMessage(OWNER, 700, gone.id);
     instances.prune(0, Date.now() + 10_000); // session goes away
     await bot.handleUpdate(replyUpdate("hola?", 700));
     expect(sent("sendMessage").at(-1)!.payload.text).toMatch(/no longer running/);
     await new Promise((r) => setTimeout(r, 20));
     expect(turns).toHaveLength(0); // and it must NOT fall through to a new turn
-    afterEachCleanup();
   });
 
   it("a reply to a finished daemon-run session becomes that chat's next turn", async () => {
     // Per-turn sessions register under their session id and are dropped when
     // the turn's claude process exits; the reply is then just the next message.
     const turn = instances.register({ label: "Downloads", cwd: "/d", sessionId: "s1" });
-    instances.claimMessage(800, turn.id);
+    instances.claimMessage(OWNER, 800, turn.id);
     instances.dropBySession("s1");
     await bot.handleUpdate(replyUpdate("sigue con eso", 800));
     await vi.waitFor(() => expect(turns).toHaveLength(1));
     expect(turns[0]!.prompt).toBe("sigue con eso");
-    afterEachCleanup();
+  });
+
+  it("a reply in a group topic is not routed by the private chat's message id", async () => {
+    config = { ...config, groupId: GROUP };
+    const desk = instances.register(desktop("desk"));
+    instances.claimMessage(OWNER, 500, desk.id); // message 500 of the private chat
+    // Message 500 of the GROUP is a different message.
+    await bot.handleUpdate(replyUpdate("not for desk", 500, OWNER, GROUP, 42));
+    expect(instances.peek(desk.id)!.inbox).toEqual([]);
+
+    const topic = instances.register({ label: "topic", cwd: "/t", sessionId: "s9" });
+    instances.claimMessage(GROUP, 500, topic.id);
+    await bot.handleUpdate(replyUpdate("for topic", 500, OWNER, GROUP, 42));
+    expect(instances.peek(topic.id)!.inbox).toEqual(["for topic"]);
+    expect(instances.peek(desk.id)!.inbox).toEqual([]);
   });
 
   it("a normal (non-reply) message still runs the default session", async () => {
     const inst = instances.register(desktop("x"));
-    instances.claimMessage(900, inst.id);
+    instances.claimMessage(OWNER, 900, inst.id);
     await bot.handleUpdate(messageUpdate("mensaje normal", OWNER));
     await vi.waitFor(() => expect(turns).toHaveLength(1));
-    afterEachCleanup();
   });
 });
 
@@ -276,7 +300,6 @@ describe("the update loop never blocks on long work", () => {
 
     release!();
     await vi.waitFor(() => expect(sent("sendMessage").some((m) => m.payload.text === "done")).toBe(true));
-    afterEachCleanup();
   });
 
   it("/config add completes through the confirmation button", async () => {
@@ -296,7 +319,6 @@ describe("the update loop never blocks on long work", () => {
     await bot.handleUpdate(callbackUpdate(yes));
     await vi.waitFor(() => expect(config.allowedDirs).toContain(more));
     expect(sent("sendMessage").some((m) => String(m.payload.text).startsWith("✅ Added"))).toBe(true);
-    afterEachCleanup();
   });
 
   it("/get inside a forum topic delivers into that topic", async () => {
@@ -305,7 +327,6 @@ describe("the update loop never blocks on long work", () => {
     await vi.waitFor(() => expect(sent("sendDocument")).toHaveLength(1));
     expect(sent("sendDocument")[0]!.payload.message_thread_id).toBe(42);
     expect(sent("sendDocument")[0]!.payload.chat_id).toBe(GROUP);
-    afterEachCleanup();
   });
 });
 
@@ -320,14 +341,12 @@ describe("blocked file sends are diagnosable", () => {
     // And the caller is told it FAILED - never a false "sent".
     expect(res.ok).toBe(false);
     expect(res.error).toContain(outside);
-    afterEachCleanup();
   });
 
   it("still sends a file that is inside the allowlist", async () => {
     const res = await bridge.sendFile({ chatId: OWNER }, path.join(allowed, "readme.txt"));
     expect(res.ok).toBe(true);
     expect(sent("sendDocument")).toHaveLength(1);
-    afterEachCleanup();
   });
 });
 
@@ -341,14 +360,12 @@ describe("captions longer than Telegram allows", () => {
     // ...and the file caption is short enough to be accepted.
     const doc = sent("sendDocument").at(-1)!;
     expect((doc.payload.caption ?? "").length).toBeLessThanOrEqual(1024);
-    afterEachCleanup();
   });
 
   it("leaves a short caption attached to the file", async () => {
     const res = await bridge.sendFile({ chatId: OWNER }, path.join(allowed, "readme.txt"), "corto");
     expect(res.ok).toBe(true);
     expect(sent("sendDocument").at(-1)!.payload.caption).toBe("corto");
-    afterEachCleanup();
   });
 });
 
@@ -358,7 +375,6 @@ describe("uploads survive a stale keep-alive socket", () => {
     const res = await bridge.sendFile({ chatId: OWNER }, path.join(allowed, "readme.txt"));
     expect(res.ok).toBe(true);
     expect(sent("sendDocument")).toHaveLength(2); // failed once, then succeeded
-    afterEachCleanup();
   }, 10_000);
 
   it("gives up after repeated failures and reports it, never a false success", async () => {
@@ -367,7 +383,6 @@ describe("uploads survive a stale keep-alive socket", () => {
     expect(res.ok).toBe(false);
     expect(res.error).toMatch(/upload failed/i);
     expect(sent("sendDocument")).toHaveLength(3); // bounded retries
-    afterEachCleanup();
   }, 15_000);
 });
 
@@ -383,7 +398,124 @@ describe("questions with buttons", () => {
     await bot.handleUpdate(callbackUpdate(no));
     await expect(pending).resolves.toBe("No");
     expect(sent("editMessageReplyMarkup")).toHaveLength(1);
-    afterEachCleanup();
+  });
+});
+
+describe("questions that expire", () => {
+  it("a timed-out question loses its buttons", async () => {
+    const short = buildBot(fakeManager, new PendingQuestions(30));
+    outgoing = [];
+    await expect(short.bridge.askUser({ chatId: OWNER }, "Allow?", ["Allow", "Deny"])).resolves.toBe(
+      "__timeout__",
+    );
+    const edits = sent("editMessageReplyMarkup");
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.payload).toMatchObject({ chat_id: OWNER, message_id: 1 });
+  });
+});
+
+describe("which Telegram failures are retried", () => {
+  it("does not retry a 400 (grammY says 'failed!' for every API error)", async () => {
+    respond = (method) =>
+      method === "sendMessage"
+        ? { ok: false, error_code: 400, description: "Bad Request: can't parse entities" }
+        : undefined;
+    await expect(bridge.sendMessage({ chatId: OWNER }, "x")).rejects.toThrow(/400/);
+    expect(sent("sendMessage")).toHaveLength(1);
+  });
+
+  it("retries a 429 after its retry_after", async () => {
+    let calls = 0;
+    respond = (method) =>
+      method === "sendMessage" && calls++ === 0
+        ? {
+            ok: false,
+            error_code: 429,
+            description: "Too Many Requests: retry after 1",
+            parameters: { retry_after: 1 },
+          }
+        : undefined;
+    await expect(bridge.sendMessage({ chatId: OWNER }, "x")).resolves.toBe(1);
+    expect(sent("sendMessage")).toHaveLength(2);
+  }, 10_000);
+});
+
+describe("/config output", () => {
+  it("is plain text, so a folder with '_' does not make Telegram reject it", async () => {
+    config = { ...config, allowedDirs: [allowed, path.join(dir, "my_project_x")] };
+    await bot.handleUpdate(messageUpdate("/config", OWNER));
+    const reply = sent("sendMessage").at(-1)!.payload;
+    expect(reply.text).toContain("my_project_x");
+    expect(reply.parse_mode).toBeUndefined();
+  });
+});
+
+describe("/setgroup before a group is configured", () => {
+  it("lets the owner's /setgroup through from a supergroup", async () => {
+    expect(config.groupId).toBeUndefined();
+    await bot.handleUpdate(messageUpdate("/setgroup", OWNER, GROUP));
+    expect(config.groupId).toBe(GROUP);
+    expect(sent("sendMessage").at(-1)!.payload.text).toContain(String(GROUP));
+  });
+
+  it("lets nothing else through from that group", async () => {
+    await bot.handleUpdate(messageUpdate("/status", OWNER, GROUP));
+    await bot.handleUpdate(messageUpdate("hola", OWNER, GROUP));
+    await bot.handleUpdate(messageUpdate("/setgroup", 999, GROUP)); // not the owner
+    await new Promise((r) => setTimeout(r, 20));
+    expect(outgoing).toHaveLength(0);
+    expect(turns).toHaveLength(0);
+    expect(config.groupId).toBeUndefined();
+  });
+});
+
+describe("receiving files", () => {
+  function documentUpdate(fileName: string, chatId = OWNER, threadId?: number): any {
+    const u = messageUpdate("", OWNER, chatId, threadId);
+    delete u.message.text;
+    delete u.message.entities;
+    u.message.document = { file_id: "f", file_unique_id: "u", file_name: fileName, file_size: 3 };
+    return u;
+  }
+  const lastText = () => String(sent("sendMessage").at(-1)?.payload.text ?? "");
+
+  it("does not save an error response as the file", async () => {
+    vi.stubGlobal("fetch", async () => new Response("Not Found", { status: 404 }));
+    await bot.handleUpdate(documentUpdate("report.pdf"));
+    await vi.waitFor(() => expect(lastText()).toMatch(/Could not save/));
+    expect(lastText()).toMatch(/404/);
+    expect(existsSync(path.join(allowed, "report.pdf"))).toBe(false);
+  });
+
+  it("never overwrites an existing file", async () => {
+    vi.stubGlobal("fetch", async () => new Response("new", { status: 200 }));
+    await bot.handleUpdate(documentUpdate("readme.txt"));
+    await vi.waitFor(() => expect(lastText()).toMatch(/Saved to/));
+    expect(readFileSync(path.join(allowed, "readme.txt"), "utf8")).toBe("hello world");
+    expect(readFileSync(path.join(allowed, "readme (1).txt"), "utf8")).toBe("new");
+  });
+
+  it("a private-chat thread does not reach the group session with the same topic id", async () => {
+    vi.stubGlobal("fetch", async () => new Response("abc", { status: 200 }));
+    config = { ...config, groupId: GROUP };
+    const proj = path.join(allowed, "proj");
+    mkdirSync(proj);
+    store.create({ cwd: proj, model: "sonnet", mode: "full", chatId: GROUP, topicId: 42 });
+    await bot.handleUpdate(documentUpdate("drop.txt", OWNER, 42));
+    await vi.waitFor(() => expect(lastText()).toMatch(/Saved to|Could not save|No session/));
+    expect(existsSync(path.join(proj, "drop.txt"))).toBe(false);
+    expect(existsSync(path.join(allowed, "drop.txt"))).toBe(true); // the private chat's default session
+  });
+
+  it("a file in the group's topic goes to that topic's session", async () => {
+    vi.stubGlobal("fetch", async () => new Response("abc", { status: 200 }));
+    config = { ...config, groupId: GROUP };
+    const proj = path.join(allowed, "proj");
+    mkdirSync(proj);
+    store.create({ cwd: proj, model: "sonnet", mode: "full", chatId: GROUP, topicId: 42 });
+    await bot.handleUpdate(documentUpdate("drop.txt", GROUP, 42));
+    await vi.waitFor(() => expect(lastText()).toMatch(/Saved to/));
+    expect(existsSync(path.join(proj, "drop.txt"))).toBe(true);
   });
 });
 
@@ -396,14 +528,12 @@ describe("updates that waited too long", () => {
     expect(turns).toHaveLength(0);
     await bot.handleUpdate(messageUpdate("new command", OWNER));
     await vi.waitFor(() => expect(turns).toHaveLength(1));
-    afterEachCleanup();
   });
 });
 
 describe("bot (offline integration)", () => {
   it("drops updates from a non-owner with NO reply (FR-1)", async () => {
     await bot.handleUpdate(messageUpdate("/status", 999));
-    afterEachCleanup();
     expect(outgoing).toHaveLength(0);
   });
 
@@ -412,7 +542,6 @@ describe("bot (offline integration)", () => {
     const msgs = sent("sendMessage");
     expect(msgs.length).toBeGreaterThan(0);
     expect(msgs[0]!.payload.text).toContain("Bridge");
-    afterEachCleanup();
   });
 
   it("/sessions shows connected Claude Code sessions and how they receive replies", async () => {
@@ -426,28 +555,24 @@ describe("bot (offline integration)", () => {
     expect(text).toContain("[idle-proj]");
     expect(text).toMatch(/waiting/);
     expect(live.id).not.toBe(idle.id);
-    afterEachCleanup();
   });
 
   it("/ls lists an allowed folder for the owner", async () => {
     await bot.handleUpdate(messageUpdate(`/ls ${allowed}`, OWNER));
     const text = sent("sendMessage").at(-1)!.payload.text;
     expect(text).toContain("readme.txt");
-    afterEachCleanup();
   });
 
   it("/ls refuses a folder outside the allowlist", async () => {
     await bot.handleUpdate(messageUpdate(`/ls ${path.join(dir, "nope")}`, OWNER));
     const text = sent("sendMessage").at(-1)!.payload.text;
     expect(text).toMatch(/not inside an allowed|does not exist|not allowed/i);
-    afterEachCleanup();
   });
 
   it("/find locates a file by fragment", async () => {
     await bot.handleUpdate(messageUpdate("/find readme", OWNER));
     const text = sent("sendMessage").at(-1)!.payload.text;
     expect(text).toContain("readme.txt");
-    afterEachCleanup();
   });
 
   it("a plain message creates the default session and runs a turn (FR-4)", async () => {
@@ -459,7 +584,6 @@ describe("bot (offline integration)", () => {
       const replies = sent("sendMessage").map((m) => m.payload.text);
       expect(replies.some((t) => t.includes("echo:hello there"))).toBe(true);
     });
-    afterEachCleanup();
   });
 
   it("reuses the same default session on the next message (FR-5)", async () => {
@@ -468,10 +592,9 @@ describe("bot (offline integration)", () => {
     await bot.handleUpdate(messageUpdate("second", OWNER));
     await vi.waitFor(() => expect(turns).toHaveLength(2));
     expect(turns[0]!.session.id).toBe(turns[1]!.session.id);
-    afterEachCleanup();
   });
 
-  it("/panic locks and blocks; /unlock restores (FR-2)", async () => {
+  it("/panic locks; /unlock restores (FR-2)", async () => {
     // Use a manager whose panic flag actually toggles.
     let panicked = false;
     const m: ManagerLike = {
@@ -491,6 +614,5 @@ describe("bot (offline integration)", () => {
     expect(sent("sendMessage").at(-1)!.payload.text).toContain("PANIC");
     await b.handleUpdate(messageUpdate("/unlock", OWNER));
     expect(panicked).toBe(false);
-    afterEachCleanup();
   });
 });

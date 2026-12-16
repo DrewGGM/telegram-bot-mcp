@@ -10,7 +10,7 @@ import { DATA_DIR, type SessionMode } from "../config/config.js";
  * atomic (temp file + rename) so a crash mid-write can't corrupt the store.
  */
 
-export type SessionState = "idle" | "running" | "hibernated";
+type SessionState = "idle" | "running" | "hibernated";
 
 export interface Session {
   /** Internal short id used in commands (/kill s3). */
@@ -59,10 +59,6 @@ export class SessionStore {
 
   get(id: string): Session | undefined {
     return this.doc.sessions.find((s) => s.id === id);
-  }
-
-  byTopic(topicId: number): Session | undefined {
-    return this.doc.sessions.find((s) => s.topicId === topicId);
   }
 
   /** The default (private-chat) session for a chat, if one exists. */

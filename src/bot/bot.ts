@@ -1,4 +1,4 @@
-import { Bot, InlineKeyboard, InputFile } from "grammy";
+import { Bot, GrammyError, HttpError, InlineKeyboard, InputFile } from "grammy";
 import type { UserFromGetMe } from "grammy/types";
 import path from "node:path";
 import { Agent } from "node:https";
@@ -32,6 +32,8 @@ import {
 } from "../telegram/localApi.js";
 import { pollingWatchdog } from "../telegram/polling.js";
 import {
+  ASK_CANCELLED_ANSWER,
+  ASK_TIMEOUT_ANSWER,
   GLOBAL_SESSION_ID,
   type BridgeTarget,
   type SendFileResult,
@@ -70,8 +72,28 @@ const MAX_LIST_ENTRIES = 100;
 /** Messages older than this when they reach the daemon are logged and skipped. */
 const STALE_UPDATE_SECONDS = 15 * 60;
 
-/** Error messages that mean "the network hiccuped", worth one more try. */
-const TRANSIENT_ERROR = /ECONNRESET|socket hang up|ETIMEDOUT|EPIPE|ENOTFOUND|ECONNREFUSED|network|failed/i;
+/**
+ * Socket-level failures, for errors grammY does not wrap: those thrown by our
+ * own API transformers (the local Bot API server route). Not "failed": every
+ * GrammyError says "Call to 'x' failed!", including a 400 that will never pass.
+ */
+const NETWORK_ERROR = /ECONNRESET|socket hang up|ETIMEDOUT|EPIPE|ENOTFOUND|ECONNREFUSED/i;
+/** A 429 asking us to wait longer than this is not retried inline. */
+const MAX_RETRY_AFTER_SECONDS = 30;
+
+/** How long to wait before another try, or undefined when the failure is not transient. */
+function retryDelayMs(err: unknown, attempt: number, baseDelayMs: number): number | undefined {
+  const backoff = baseDelayMs * attempt;
+  if (err instanceof GrammyError) {
+    if (err.error_code === 429) {
+      const after = err.parameters.retry_after ?? 1;
+      return after <= MAX_RETRY_AFTER_SECONDS ? Math.max(backoff, after * 1000) : undefined;
+    }
+    return err.error_code >= 500 ? backoff : undefined;
+  }
+  if (err instanceof HttpError) return backoff;
+  return NETWORK_ERROR.test(String(err)) ? backoff : undefined;
+}
 
 /**
  * grammY handles long-polling updates strictly one at a time. A handler that
@@ -84,24 +106,21 @@ function detach(work: Promise<unknown>, what: string): void {
 }
 
 /**
- * Retry a Telegram call on transient network failures. grammY keeps HTTP
- * sockets alive and the long-polling loop leaves idle ones behind; when
- * Telegram has already closed one, reusing it surfaces as `write ECONNRESET`.
- * A retry gets a fresh socket.
+ * Retry a Telegram call on transient failures: a dropped connection (it
+ * surfaces as `ECONNRESET`, and a retry opens a new one), a 429 with its
+ * retry_after, or a 5xx.
  */
 async function withRetry<T>(fn: () => Promise<T>, what: string, attempts = 3, baseDelayMs = 500): Promise<T> {
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= attempts; attempt++) {
+  for (let attempt = 1; ; attempt++) {
     try {
       return await fn();
     } catch (err) {
-      lastErr = err;
-      if (!TRANSIENT_ERROR.test(String(err)) || attempt === attempts) throw err;
+      const delay = retryDelayMs(err, attempt, baseDelayMs);
+      if (delay === undefined || attempt === attempts) throw err;
       log.warn({ attempt, what, err: String(err) }, "transient Telegram failure, retrying");
-      await new Promise((r) => setTimeout(r, baseDelayMs * attempt));
+      await new Promise((r) => setTimeout(r, delay));
     }
   }
-  throw lastErr;
 }
 
 function threadOpts(target: BridgeTarget): { message_thread_id?: number } {
@@ -237,10 +256,11 @@ export function createBot(deps: BotDeps): { bot: Bot; bridge: TelegramBridge } {
       if ((i + 1) % 2 === 0) kb.row();
     });
     const parts = chunkMessage(question);
+    let buttonsMessageId: number | undefined;
     for (const [i, part] of parts.entries()) {
       // Buttons go on the last part, the one the owner sees at the bottom.
       const last = i === parts.length - 1;
-      await withRetry(
+      const msg = await withRetry(
         () =>
           bot.api.sendMessage(target.chatId, part, {
             ...(last ? { reply_markup: kb } : {}),
@@ -248,13 +268,32 @@ export function createBot(deps: BotDeps): { bot: Bot; bridge: TelegramBridge } {
           }),
         "ask",
       );
+      if (last) buttonsMessageId = msg.message_id;
     }
-    return promise;
+    const answer = await promise;
+    // A tap already removed the buttons; an expired question must not leave
+    // live-looking ones behind either.
+    if (
+      (answer === ASK_TIMEOUT_ANSWER || answer === ASK_CANCELLED_ANSWER) &&
+      buttonsMessageId !== undefined
+    ) {
+      await bot.api.editMessageReplyMarkup(target.chatId, buttonsMessageId).catch(() => {});
+    }
+    return answer;
   }
 
   async function confirm(target: BridgeTarget, prompt: string): Promise<boolean> {
     const answer = await ask(target, prompt, [YES_LABEL, NO_LABEL]);
     return answer === YES_LABEL;
+  }
+
+  /**
+   * The session bound to a forum topic of this chat. Topic ids are per chat, so
+   * the same number elsewhere (a private-chat thread, an earlier group) is a
+   * different topic.
+   */
+  function topicSession(chatId: number, topicId: number): Session | undefined {
+    return store.list().find((s) => s.chatId === chatId && s.topicId === topicId);
   }
 
   function targetOf(session: Session): BridgeTarget {
@@ -578,7 +617,8 @@ export function createBot(deps: BotDeps): { bot: Bot; bridge: TelegramBridge } {
   bot.command("kill", async (ctx) => {
     const id = ctx.match.trim();
     const session =
-      store.get(id) ?? (ctx.msg?.message_thread_id ? store.byTopic(ctx.msg.message_thread_id) : undefined);
+      store.get(id) ??
+      (ctx.msg?.message_thread_id ? topicSession(ctx.chat.id, ctx.msg.message_thread_id) : undefined);
     if (!session) {
       await ctx.reply("Usage: /kill <session-id> (see /sessions)");
       return;
@@ -598,7 +638,7 @@ export function createBot(deps: BotDeps): { bot: Bot; bridge: TelegramBridge } {
 
   bot.command("info", async (ctx) => {
     const session = ctx.msg?.message_thread_id
-      ? store.byTopic(ctx.msg.message_thread_id)
+      ? topicSession(ctx.chat.id, ctx.msg.message_thread_id)
       : store.defaultFor(ctx.chat.id);
     if (!session) {
       await ctx.reply("No session bound to this chat/topic.");
@@ -715,9 +755,10 @@ export function createBot(deps: BotDeps): { bot: Bot; bridge: TelegramBridge } {
       setConfig(next);
       await ctx.reply(`✅ Turn timeout set to ${next.turnTimeoutMinutes} min.`);
     } else {
+      // Plain text: Markdown would choke on a folder name with `_` or `*`.
       await ctx.reply(
         [
-          "*Config*",
+          "⚙️ Config",
           `allowed folders:\n${cfg.allowedDirs.map((d) => `• ${d}`).join("\n") || "(none)"}`,
           `default model: ${cfg.defaultModel}`,
           `default mode: ${cfg.defaultMode}`,
@@ -725,7 +766,6 @@ export function createBot(deps: BotDeps): { bot: Bot; bridge: TelegramBridge } {
           "",
           "Usage: /config add <abs path> · /config remove <abs path> · /config timeout <min>",
         ].join("\n"),
-        { parse_mode: "Markdown" },
       );
     }
   });
@@ -734,9 +774,11 @@ export function createBot(deps: BotDeps): { bot: Bot; bridge: TelegramBridge } {
 
   bot.on([":document", ":photo"], async (ctx) => {
     const cfg = getConfig();
-    const session = ctx.msg.message_thread_id
-      ? store.byTopic(ctx.msg.message_thread_id)
-      : (store.defaultFor(ctx.chat.id) ?? ensureDefaultSession(ctx.chat.id, cfg));
+    const topicId = ctx.msg.message_thread_id;
+    const session =
+      topicId !== undefined && ctx.chat.id === cfg.groupId
+        ? topicSession(ctx.chat.id, topicId)
+        : (store.defaultFor(ctx.chat.id) ?? ensureDefaultSession(ctx.chat.id, cfg));
     if (!session) {
       await ctx.reply("No session to receive this file. Open a topic session first.");
       return;
@@ -764,10 +806,12 @@ export function createBot(deps: BotDeps): { bot: Bot; bridge: TelegramBridge } {
           const file = await ctx.getFile();
           const url = `https://api.telegram.org/file/bot${deps.token}/${file.file_path}`;
           const resp = await fetch(url);
+          // Never write an error page to disk as if it were the file.
+          if (!resp.ok) throw new Error(`download failed (HTTP ${resp.status})`);
           const buf = Buffer.from(await resp.arrayBuffer());
-          writeFileSync(dest.value!.path, buf);
-          audit({ kind: "file.received", path: dest.value!.path, bytes: buf.length });
-          await send(target, `✅ Saved to ${dest.value!.path} (${humanSize(buf.length)}).`);
+          const saved = writeNewFile(dest.value!.path, buf);
+          audit({ kind: "file.received", path: saved, bytes: buf.length });
+          await send(target, `✅ Saved to ${saved} (${humanSize(buf.length)}).`);
         } catch (e) {
           await send(target, `⚠️ Could not save the file: ${String(e)}`);
         }
@@ -787,7 +831,9 @@ export function createBot(deps: BotDeps): { bot: Bot; bridge: TelegramBridge } {
     // session instead of running a turn here (FR-19 two-way).
     const repliedTo = ctx.msg.reply_to_message?.message_id;
     if (repliedTo !== undefined && deps.instances) {
-      const origin = deps.instances.ownerOfMessage(repliedTo);
+      // Message ids are per chat: the same number in a group topic is a
+      // different message from the one in the private chat.
+      const origin = deps.instances.ownerOfMessage(ctx.chat.id, repliedTo);
       log.debug(
         {
           repliedTo,
@@ -825,7 +871,7 @@ export function createBot(deps: BotDeps): { bot: Bot; bridge: TelegramBridge } {
 
     let session: Session | undefined;
     if (ctx.msg.message_thread_id && ctx.chat.id === cfg.groupId) {
-      session = store.byTopic(ctx.msg.message_thread_id);
+      session = topicSession(ctx.chat.id, ctx.msg.message_thread_id);
       if (!session) {
         await ctx.reply("This topic has no session (it may have been killed). Use /new.");
         return;
@@ -926,6 +972,25 @@ export function createBot(deps: BotDeps): { bot: Bot; bridge: TelegramBridge } {
   bot.catch((err) => log.error({ err: err.error }, "bot error"));
 
   return { bot, bridge };
+}
+
+/**
+ * Write a received file without replacing anything: an existing file keeps
+ * its content and the upload is saved next to it as `name (n).ext`. `wx` also
+ * refuses to follow a symlink planted at the target name. Returns the path used.
+ */
+function writeNewFile(dest: string, data: Buffer): string {
+  const { dir, name, ext } = path.parse(dest);
+  for (let n = 0; n < 100; n++) {
+    const candidate = n === 0 ? dest : path.join(dir, `${name} (${n})${ext}`);
+    try {
+      writeFileSync(candidate, data, { flag: "wx" });
+      return candidate;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+  }
+  throw new Error(`too many files named like ${path.basename(dest)} already exist`);
 }
 
 function formatDuration(seconds: number): string {

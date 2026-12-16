@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { ASK_CANCELLED_ANSWER, ASK_TIMEOUT_ANSWER } from "../ipc/protocol.js";
 
 /**
@@ -5,6 +6,10 @@ import { ASK_CANCELLED_ANSWER, ASK_TIMEOUT_ANSWER } from "../ipc/protocol.js";
  * confirmations (FR-16) and the MCP `telegram_ask_user` tool (FR-17): a message
  * with buttons is sent, and the promise resolves when the owner taps one. Each
  * question has a short id encoded into callback_data as `q:<id>:<index>`.
+ *
+ * Ids are random, not a counter: a counter restarts at 1 with the daemon, so an
+ * old message's "Allow" button would answer whichever question happened to get
+ * the same number after a restart.
  */
 
 interface Pending {
@@ -17,14 +22,16 @@ const DEFAULT_QUESTION_TIMEOUT_MS = 10 * 60_000;
 
 export class PendingQuestions {
   private readonly map = new Map<string, Pending>();
-  private seq = 0;
+
+  constructor(private readonly defaultTimeoutMs: number = DEFAULT_QUESTION_TIMEOUT_MS) {}
 
   /** Register a question; returns its id and a promise that resolves on answer. */
   register(
     options: string[],
-    timeoutMs: number = DEFAULT_QUESTION_TIMEOUT_MS,
+    timeoutMs: number = this.defaultTimeoutMs,
   ): { id: string; promise: Promise<string> } {
-    const id = (++this.seq).toString(36);
+    // 64 random bits as hex keeps `q:<id>:<index>` far below the 64-byte callback_data cap.
+    const id = randomBytes(8).toString("hex");
     const promise = new Promise<string>((resolve) => {
       const timer = setTimeout(() => {
         this.map.delete(id);
@@ -41,7 +48,7 @@ export class PendingQuestions {
 
   /** Parse a callback_data string produced by {@link callbackData}. */
   parse(data: string): { id: string; index: number } | null {
-    const m = /^q:([0-9a-z]+):(\d+)$/.exec(data);
+    const m = /^q:([0-9a-f]+):(\d+)$/.exec(data);
     if (!m) return null;
     return { id: m[1]!, index: Number(m[2]) };
   }

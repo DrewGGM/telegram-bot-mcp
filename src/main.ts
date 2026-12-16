@@ -112,8 +112,8 @@ async function main(): Promise<void> {
   process.once("SIGINT", () => void shutdown("SIGINT"));
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
 
-  // Boot smoke test hook: if set, shut down cleanly after N ms (used by CI to
-  // verify the daemon connects and long-polls without leaving a process behind).
+  // Boot smoke test (docs/E2E.md): if set, shut down cleanly after N ms, to
+  // verify the daemon connects and long-polls without leaving a process behind.
   const smokeMs = Number(process.env.TBM_SMOKE_EXIT_MS);
   if (Number.isFinite(smokeMs) && smokeMs > 0) {
     setTimeout(() => void shutdown("SMOKE"), smokeMs);
@@ -142,9 +142,9 @@ async function main(): Promise<void> {
 }
 
 /**
- * Retry a non-critical startup task with backoff, forever. Used for cosmetics
- * (the command menu) that must never prevent the bridge from coming up when the
- * network is still settling after a reboot.
+ * Retry a startup task with backoff, forever, so the bridge still comes up
+ * when the network is settling after a reboot (the Telegram handshake, the
+ * command menu).
  */
 async function retryForever(fn: () => Promise<void>, label: string): Promise<void> {
   let delay = 5_000;

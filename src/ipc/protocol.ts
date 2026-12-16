@@ -3,7 +3,7 @@
  *
  * Transport is HTTP on 127.0.0.1 only (security baseline §4.1.2). Every request
  * is a POST carrying a bearer token in {@link IPC_TOKEN_HEADER}: a per-turn
- * token minted at spawn time and kept in memory, or the persisted desktop token
+ * token minted at spawn time and revoked when the turn ends, or the persisted desktop token
  * (FR-19). The bridge NEVER sends a chat/topic id — the daemon derives the
  * destination from the token alone (ADR-5, anti-exfiltration).
  */

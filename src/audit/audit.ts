@@ -6,7 +6,9 @@ import { DATA_DIR } from "../config/config.js";
  * Append-only JSONL audit log (FR-21). Every security-relevant action — command
  * received, session created, file sent/received, confirmation, guardrail block —
  * lands here with a timestamp. Separate from the operational pino log on purpose:
- * this is the tamper-evident trail, one JSON object per line.
+ * this is the security trail, one JSON object per line. It is a plain file, not
+ * tamper-evident; agent sessions cannot edit it because data/ is a protected
+ * path for the guardrail hook.
  */
 
 export type AuditEvent =

@@ -18,6 +18,8 @@ The user-facing picture is in the [README](../README.md).
 | `ipc/server.ts`          | Loopback-only HTTP server: token auth, destination fixing, bridge routes.                                            |
 | `ipc/instances.ts`       | Registry of bridge instances: identity, liveness, waiting/push state, inbox, message ownership.                      |
 | `ipc/protocol.ts`        | The IPC contract (routes, bodies, results) shared by daemon and bridge.                                              |
+| `ipc/globalToken.ts`     | The one persisted token that desktop Claude Code sessions use to reach the daemon.                                   |
+| `telegram/polling.ts`    | Per-request deadline for long polling, so a lost response cannot leave the bot deaf.                                 |
 | `mcp/server.ts`          | The `telegram-bridge` MCP server: tools, channel push, permission relay, reply loop.                                 |
 | `mcp/channel.ts`         | Detects whether the parent `claude` opted this server in as a channel.                                               |
 | `mcp/replies.ts`         | Decides where a pulled reply goes (tool → channel → inbox), exactly once.                                            |
@@ -37,7 +39,10 @@ own session store), and `/panic` is just "kill the children".
 
 **ADR-3 · Guardrails as PreToolUse hooks, not permission modes.** Permission modes are the model's
 UX; hooks are the harness's law. The hook runs before every `Bash`/`PowerShell`/`Write`/`Edit`/
-`NotebookEdit` call, in all modes, and fails closed on internal errors for those tools.
+`NotebookEdit` call, in all modes. It fails closed: any error exits 2, and the settings carry
+`"onFailure": "block"` so a crash, a missing script or a timeout blocks as well. It protects the
+bridge's own install folder, `data/` and `config.json` even inside the allowlist. It is not a
+sandbox: shell commands are pattern-checked, not path- or network-confined.
 
 **ADR-4 · Forum topics as the multi-session UX.** One topic per session; the topic id is the
 routing key.
@@ -54,7 +59,7 @@ Every bridge process registers with the daemon at startup and gets an unguessabl
 message it sends is remembered as "owned" by that instance. When you swipe-reply in Telegram:
 
 ```
-owner swipe-reply ─► bot (auth gate) ─► instances.ownerOfMessage(replied id)
+owner swipe-reply ─► bot (auth gate) ─► instances.ownerOfMessage(chat id, replied id)
                                            │
               alive? ──no──► desktop session: "no longer running"
                  │            per-turn session: fall through → next turn of that chat/topic
@@ -127,7 +132,7 @@ immediately; long work is `detach()`ed and its failures are logged. This is chea
   a database; the interface is small enough to swap later.
 - **FR-16 (destructive-op confirmation)** is realised through permission modes + the guardrail hook
   rather than a per-edit Telegram button. `ro` never edits; `edit`/`full` auto-apply inside the
-  allowlist while the hook blocks everything outside it and all deny-listed commands. Allowlist
+  allowlist while the hook blocks file edits outside it and all deny-listed commands. Allowlist
   changes via `/config` still require a button, and the agent can always ask through
   `telegram_ask_user`.
 - **Reads are allowed broadly; writes and commands are confined.** Because the message destination

@@ -8,14 +8,19 @@
  *
  * Contract: read the hook payload as JSON on stdin. To BLOCK, exit with code 2
  * and print the reason to stderr (Claude Code feeds stderr back to the model).
- * To ALLOW, exit 0. Any internal error fails OPEN-ly to exit 0 is NOT acceptable
- * here — we fail CLOSED (block) on unexpected errors touching a write/exec tool.
+ * To ALLOW, exit 0. Every internal error (stdin unreadable, payload not JSON
+ * or without a tool name, malformed environment, an exception) blocks with
+ * exit 2. A hook that cannot even start is covered by `"onFailure": "block"`
+ * in the settings guardrails.ts writes.
  *
- * The folder allowlist is passed by the daemon via TBM_ALLOWED_DIRS (JSON array)
- * in the spawn environment, so the hook needs no config file access.
+ * The daemon passes the folder allowlist in TBM_ALLOWED_DIRS and the bridge's
+ * own files in TBM_PROTECTED_DIRS (JSON arrays) through the spawn environment,
+ * so the hook needs no config file access. The protected set is also derived
+ * here from the install location, so a missing variable never weakens it.
  */
+import { protectedPaths } from "../config/config.js";
 import { checkCommand } from "./commands.js";
-import { isPathAllowed } from "./paths.js";
+import { isPathAllowed, mentionsProtectedPath } from "./paths.js";
 
 export interface HookDecision {
   block: boolean;
@@ -25,16 +30,25 @@ export interface HookDecision {
 const COMMAND_TOOLS = new Set(["Bash", "PowerShell"]);
 const WRITE_TOOLS = new Set(["Write", "Edit", "NotebookEdit"]);
 
+const PROTECTED_REASON =
+  "belongs to the bridge itself (its code, config or state), which sessions may never change";
+
 /**
  * Pure decision for a tool call. `Read`/search tools are allowed anywhere:
  * exfiltration is already prevented by the daemon fixing the message destination
  * to the owner (ADR-5), so broad reads gain no capability. Writes/execs are the
  * dangerous surface and are gated hard.
+ *
+ * `protectedDirs` (files or folders) are never writable, even inside the
+ * allowlist. For shell commands that is best-effort: a command run from inside
+ * one, or naming one by absolute path, is blocked (see mentionsProtectedPath).
  */
 export function evaluateHook(
   toolName: string,
   toolInput: Record<string, unknown>,
   allowedDirs: readonly string[],
+  protectedDirs: readonly string[] = [],
+  cwd?: string,
 ): HookDecision {
   if (COMMAND_TOOLS.has(toolName)) {
     const command = typeof toolInput.command === "string" ? toolInput.command : "";
@@ -43,6 +57,19 @@ export function evaluateHook(
       return {
         block: true,
         reason: `Blocked by guardrail (${check.rule}): this command class is never allowed.`,
+      };
+    }
+    if (cwd && isPathAllowed(cwd, protectedDirs).allowed) {
+      return {
+        block: true,
+        reason: `Blocked by guardrail: the working directory '${cwd}' ${PROTECTED_REASON}.`,
+      };
+    }
+    const named = mentionsProtectedPath(command, protectedDirs);
+    if (named !== undefined) {
+      return {
+        block: true,
+        reason: `Blocked by guardrail: the command names '${named}', which ${PROTECTED_REASON}.`,
       };
     }
     return { block: false };
@@ -54,13 +81,18 @@ export function evaluateHook(
       (typeof toolInput.path === "string" && toolInput.path) ||
       (typeof toolInput.notebook_path === "string" && toolInput.notebook_path) ||
       "";
-    if (!filePath) return { block: false };
+    if (!filePath) {
+      return { block: true, reason: `Blocked by guardrail: ${toolName} call without a file path.` };
+    }
     const check = isPathAllowed(filePath, allowedDirs);
     if (!check.allowed) {
       return {
         block: true,
         reason: `Blocked by guardrail: '${filePath}' is outside the allowed directories (${check.reason}).`,
       };
+    }
+    if (isPathAllowed(filePath, protectedDirs).allowed) {
+      return { block: true, reason: `Blocked by guardrail: '${filePath}' ${PROTECTED_REASON}.` };
     }
     return { block: false };
   }
@@ -71,39 +103,44 @@ export function evaluateHook(
 // The process glue below is covered by hook-process.test.ts (a real subprocess),
 // which v8 coverage cannot observe in-process.
 /* v8 ignore start */
-function readAllowedDirs(): string[] {
-  try {
-    const raw = process.env.TBM_ALLOWED_DIRS;
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string") : [];
-  } catch {
-    return [];
+/** A JSON array of strings from the environment; unset means empty, malformed throws. */
+function readPathList(name: string): string[] {
+  const raw = process.env[name];
+  if (!raw) return [];
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed) || !parsed.every((x) => typeof x === "string")) {
+    throw new Error(`${name} is not a JSON array of strings`);
   }
+  return parsed;
+}
+
+async function decide(): Promise<{ toolName: string; decision: HookDecision }> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  const payload: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  if (payload === null || typeof payload !== "object") throw new Error("hook payload is not a JSON object");
+  const { tool_name: toolName, tool_input: toolInput, cwd } = payload as Record<string, unknown>;
+  if (typeof toolName !== "string" || toolName === "") throw new Error("hook payload has no tool_name");
+  const decision = evaluateHook(
+    toolName,
+    toolInput !== null && typeof toolInput === "object" ? (toolInput as Record<string, unknown>) : {},
+    readPathList("TBM_ALLOWED_DIRS"),
+    [...readPathList("TBM_PROTECTED_DIRS"), ...protectedPaths()],
+    typeof cwd === "string" ? cwd : undefined,
+  );
+  return { toolName, decision };
 }
 
 async function main(): Promise<void> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
-  let payload: Record<string, any>;
-  try {
-    payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-  } catch {
-    payload = {};
-  }
-
-  const toolName = typeof payload.tool_name === "string" ? payload.tool_name : "";
-  const toolInput = payload.tool_input && typeof payload.tool_input === "object" ? payload.tool_input : {};
-
+  let toolName = "";
   let decision: HookDecision;
   try {
-    decision = evaluateHook(toolName, toolInput, readAllowedDirs());
+    ({ toolName, decision } = await decide());
   } catch (err) {
-    // Fail closed for dangerous tools, open for everything else.
-    const dangerous = COMMAND_TOOLS.has(toolName) || WRITE_TOOLS.has(toolName);
-    decision = dangerous
-      ? { block: true, reason: `Guardrail error, blocking defensively: ${String(err)}` }
-      : { block: false };
+    decision = {
+      block: true,
+      reason: `Guardrail error, blocking defensively: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
 
   if (decision.block) {
@@ -123,6 +160,9 @@ async function main(): Promise<void> {
 // Run main only when executed directly as the hook (not when imported by tests).
 const isDirectRun = process.argv[1] !== undefined && /security[\\/]hook\.(ts|js)$/.test(process.argv[1]);
 if (isDirectRun) {
-  void main();
+  main().catch((err: unknown) => {
+    process.stderr.write(`Guardrail error, blocking defensively: ${String(err)}\n`);
+    process.exit(2);
+  });
 }
 /* v8 ignore stop */

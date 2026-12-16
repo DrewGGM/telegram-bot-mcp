@@ -11,8 +11,11 @@ import { log } from "../logger.js";
  *
  * It is an accelerator, never a dependency: grammY keeps long-polling the cloud
  * API for updates, so no `logOut` is needed and the bot keeps working when the
- * server is down. Every *outgoing* call is tried on the local server first via
- * {@link localFirstTransformer} and falls back to the cloud API transparently.
+ * server is down. Once `localApiRoot` is configured (it is off by default:
+ * the bot token travels in every request URL, so it must only go to a server
+ * the owner set up), every *outgoing* call is tried on the local server first
+ * via {@link localFirstTransformer} and falls back to the cloud API
+ * transparently.
  * A full `apiRoot` switch would move `getUpdates` there too and make Docker a
  * hard dependency for the bot to work at all; that trade was deliberately
  * refused.

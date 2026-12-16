@@ -25,7 +25,6 @@ export interface BridgeInstance {
   cwd: string;
   /** IPC session the registering token belongs to (`global` for desktop sessions). */
   sessionId: string;
-  registeredAt: number;
   /** Last time the bridge process talked to us — refreshed by every call, including polls. */
   lastSeenAt: number;
   /** The bridge can inject replies straight into its Claude session (channel mode). */
@@ -64,11 +63,12 @@ const MAX_TRACKED_MESSAGES = 2000;
 export class InstanceRegistry {
   private readonly byId = new Map<string, BridgeInstance>();
   /**
-   * Telegram message id -> who sent it. The label and session are stored
-   * alongside the id so we can still name the session in a reply after it has
-   * exited.
+   * Telegram message (chat id + message id) -> who sent it. Message ids are
+   * only unique within a chat, so the chat is part of the key. The label and
+   * session are stored alongside the id so we can still name the session in a
+   * reply after it has exited.
    */
-  private readonly messageOwner = new Map<number, { id: string; label: string; sessionId: string }>();
+  private readonly messageOwner = new Map<string, { id: string; label: string; sessionId: string }>();
 
   register(input: RegisterInput): BridgeInstance {
     const id = randomBytes(12).toString("hex");
@@ -78,7 +78,6 @@ export class InstanceRegistry {
       label: input.label.slice(0, MAX_LABEL) || "claude",
       cwd: input.cwd,
       sessionId: input.sessionId,
-      registeredAt: now,
       lastSeenAt: now,
       push: input.push === true,
       waiting: false,
@@ -96,7 +95,7 @@ export class InstanceRegistry {
     return found;
   }
 
-  /** Look up without touching `lastSeenAt` (for listings and tests). */
+  /** Look up without touching `lastSeenAt` (for tests). */
   peek(id: string): BridgeInstance | undefined {
     return this.byId.get(id);
   }
@@ -119,9 +118,9 @@ export class InstanceRegistry {
   }
 
   /** Remember which session a delivered Telegram message came from. */
-  claimMessage(messageId: number, instanceId: string): void {
+  claimMessage(chatId: number, messageId: number, instanceId: string): void {
     const inst = this.byId.get(instanceId);
-    this.messageOwner.set(messageId, {
+    this.messageOwner.set(messageKey(chatId, messageId), {
       id: instanceId,
       label: inst?.label ?? "claude",
       sessionId: inst?.sessionId ?? "",
@@ -138,8 +137,8 @@ export class InstanceRegistry {
    * even when the session has since exited (`alive: false`) so the caller can
    * say so instead of silently routing the reply somewhere else.
    */
-  ownerOfMessage(messageId: number, now: number = Date.now()): MessageOrigin | undefined {
-    const entry = this.messageOwner.get(messageId);
+  ownerOfMessage(chatId: number, messageId: number, now: number = Date.now()): MessageOrigin | undefined {
+    const entry = this.messageOwner.get(messageKey(chatId, messageId));
     if (!entry) return undefined;
     const inst = this.byId.get(entry.id);
     return {
@@ -220,4 +219,8 @@ export class InstanceRegistry {
     }
     return removed;
   }
+}
+
+function messageKey(chatId: number, messageId: number): string {
+  return `${chatId}:${messageId}`;
 }

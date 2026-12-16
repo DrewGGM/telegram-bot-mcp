@@ -26,10 +26,6 @@ export class DaemonError extends Error {
     super(message);
     this.name = "DaemonError";
   }
-  /** The daemon is not running (or not on this port) — nothing to retry quickly. */
-  get unreachable(): boolean {
-    return this.status === null;
-  }
 }
 
 export class DaemonClient {

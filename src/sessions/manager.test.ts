@@ -1,11 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { SessionManager } from "./manager.js";
+import { SessionManager, childEnv, conversationMissing, killTree } from "./manager.js";
 import { SessionStore } from "./store.js";
 import { IpcServer } from "../ipc/server.js";
-import { DATA_DIR, type Config } from "../config/config.js";
+import { DATA_DIR, protectedPaths, type Config } from "../config/config.js";
 
 /**
  * Lifecycle of one turn without a real Claude: `claudeBin` points at Node,
@@ -93,4 +94,109 @@ describe("SessionManager", () => {
     // Never ran, so the next turn must still start a new conversation.
     expect(store.get(session.id)).toMatchObject({ state: "idle", firstTurnDone: false });
   }, 20_000);
+
+  it("recognises a resume of a deleted conversation", () => {
+    expect(
+      conversationMissing("No conversation found with session ID: 56203fba-c14b-4d10-acd1-dbfc47f4c179\n"),
+    ).toBe(true);
+    expect(conversationMissing("Error: rate limited")).toBe(false);
+  });
+
+  it("starts a new conversation when the old one no longer exists", async () => {
+    const manager = new SessionManager(store, config, path.join(dir, "guardrails.json"), ipc);
+    const created = store.create({ cwd: dir, model: "haiku", mode: "ro", chatId: 1 });
+    const session = store.update(created.id, { firstTurnDone: true })!;
+    const oldConversation = session.claudeSessionId;
+    const internals = manager as unknown as {
+      spawnTurn: (s: { claudeSessionId: string }) => Promise<boolean>;
+    };
+    const seen: { claudeSessionId: string; firstTurnDone: boolean }[] = [];
+    const spawnTurn = vi.spyOn(internals, "spawnTurn").mockImplementation(async (s) => {
+      seen.push({ ...(s as { claudeSessionId: string; firstTurnDone: boolean }) });
+      return seen.length === 1; // the first --resume finds nothing
+    });
+    await manager.runTurn(session, "hello", {});
+    expect(spawnTurn).toHaveBeenCalledTimes(2);
+    expect(seen[0]).toMatchObject({ claudeSessionId: oldConversation, firstTurnDone: true });
+    expect(seen[1]!.claudeSessionId).not.toBe(oldConversation);
+    expect(seen[1]!.firstTurnDone).toBe(false);
+  });
+
+  it("does not start the retry turn when /panic arrived during the first one", async () => {
+    const manager = new SessionManager(store, config, path.join(dir, "guardrails.json"), ipc);
+    const session = store.create({ cwd: dir, model: "haiku", mode: "ro", chatId: 1 });
+    const internals = manager as unknown as { spawnTurn: () => Promise<boolean> };
+    const spawnTurn = vi.spyOn(internals, "spawnTurn").mockImplementation(async () => {
+      manager.setPanicked(true); // /panic while the lost-conversation turn ran
+      return true;
+    });
+    const errors: string[] = [];
+    await manager.runTurn(session, "hello", { onError: (m) => errors.push(m) });
+    expect(spawnTurn).toHaveBeenCalledTimes(1);
+    expect(errors).toEqual([expect.stringMatching(/locked/)]);
+  });
+});
+
+describe("childEnv", () => {
+  it("hands claude none of the daemon's secrets, and the hook its inputs", () => {
+    const env = childEnv(
+      {
+        PATH: "/bin",
+        BOT_TOKEN: "123:abc",
+        TELEGRAM_API_ID: "42",
+        TELEGRAM_API_HASH: "deadbeef",
+        TBM_IPC_TOKEN: "global-bridge-token",
+      },
+      ["/work"],
+    );
+    expect(env).toEqual({
+      PATH: "/bin",
+      TBM_ALLOWED_DIRS: JSON.stringify(["/work"]),
+      TBM_PROTECTED_DIRS: JSON.stringify(protectedPaths()),
+    });
+    expect(protectedPaths()).toContain(DATA_DIR);
+  });
+});
+
+describe("killTree", () => {
+  const alive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // child.kill() on Windows leaves the grandchild running; the tree kill must not.
+  // The grandchild is detached because a Node parent would otherwise take it
+  // down through libuv's job object; claude's own children get no such help.
+  it.skipIf(process.platform !== "win32")(
+    "ends the grandchildren too on Windows",
+    async () => {
+      const script = [
+        "const { spawn } = require('node:child_process');",
+        "const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true });",
+        "console.log(g.pid);",
+        "setInterval(() => {}, 1000);",
+      ].join("\n");
+      const child = spawn(process.execPath, ["-e", script], {
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      });
+      const grandchild = await new Promise<number>((resolve) => {
+        child.stdout.setEncoding("utf8");
+        child.stdout.once("data", (d: string) => resolve(Number(d.trim())));
+      });
+      try {
+        expect(alive(grandchild)).toBe(true);
+        await killTree(child);
+        await vi.waitFor(() => expect(alive(grandchild)).toBe(false), { timeout: 5000 });
+      } finally {
+        if (alive(grandchild)) process.kill(grandchild);
+        child.kill();
+      }
+    },
+    20_000,
+  );
 });

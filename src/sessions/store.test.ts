@@ -30,7 +30,7 @@ describe("SessionStore", () => {
     const created = s1.create({ cwd: "/x", model: "sonnet", mode: "ro", chatId: 1, topicId: 42 });
     const s2 = new SessionStore(storePath);
     expect(s2.get(created.id)?.cwd).toBe("/x");
-    expect(s2.byTopic(42)?.id).toBe(created.id);
+    expect(s2.get(created.id)?.topicId).toBe(42);
   });
 
   it("finds the default session for a chat", () => {
