@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { listDir, findFiles, resolveForGet, resolveUploadTarget } from "./files.js";
@@ -9,7 +9,9 @@ let allowed: string;
 let outside: string;
 
 beforeAll(() => {
-  root = mkdtempSync(path.join(tmpdir(), "tbm-files-"));
+  // Paths come back canonical, with 8.3 short names expanded (CI's temp dir is
+  // C:\Users\RUNNER~1\...), so compare against the canonical root.
+  root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "tbm-files-")));
   allowed = path.join(root, "allowed");
   outside = path.join(root, "outside");
   mkdirSync(path.join(allowed, "sub"), { recursive: true });
