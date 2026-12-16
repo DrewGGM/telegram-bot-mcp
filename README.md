@@ -9,7 +9,9 @@ against prompt injection, and your Telegram replies reach the session that asked
 having to sit and wait for them.
 
 > Single-user by design. No inbound ports (long polling). The agent can never message anyone but you,
-> and can never touch anything outside the folders you allow — even in its most permissive mode.
+> and its file-editing tools can never write outside the folders you allow, or into the bridge's own
+> files — even in its most permissive mode. Shell commands are filtered, not sandboxed: see
+> [Security model](#security-model-deny-by-default).
 
 ---
 
@@ -26,9 +28,11 @@ having to sit and wait for them.
   to the session that sent it. Start that session in _channel mode_ and the reply is pushed straight
   into it as a new instruction — no `wait` tool, no polling. Tool-permission prompts can be
   approved from the phone too.
-- 🛡 **Hard guardrails**: a deny-list of catastrophic command classes and the folder allowlist are
-  enforced by Claude Code **PreToolUse hooks — outside the LLM** — so a malicious file or web page
-  the agent reads cannot make it destroy data, escape the allowlist, or exfiltrate to a third party.
+- 🛡 **Guardrails outside the LLM**: Claude Code **PreToolUse hooks** block catastrophic command
+  classes, keep file edits inside the folder allowlist and away from the bridge's own files, and
+  block the call if the hook itself fails — so a malicious file or web page the agent reads cannot
+  switch them off. They are a net, not a sandbox: see the limits under
+  [Security model](#security-model-deny-by-default).
 - 📦 **Big files**: with an optional local Bot API server, files up to 2 GB go out untouched; without
   it, video is compressed and other files are split to fit Telegram's 50 MB bot limit.
 - 🛑 **Kill switch**: `/panic` terminates every running turn and locks the bridge until `/unlock`.
@@ -107,7 +111,7 @@ Prefer doing it by hand? See [Manual setup](#manual-setup).
 | `/model <opus\|sonnet\|haiku>`   | Set the default model.                                                 |
 | `/ls [path]` · `/find <query>`   | Browse and search the allowed folders.                                 |
 | `/get <path>`                    | Send a file to this chat (or topic).                                   |
-| `/config [add\|remove\|timeout]` | Manage the allowlist and defaults (with confirmation).                 |
+| `/config [add\|remove\|timeout]` | Manage the allowlist and the turn timeout (`add` asks to confirm).     |
 | `/setgroup`                      | Register the current forum group for sessions.                         |
 | `/panic` · `/unlock`             | Kill everything and lock / resume.                                     |
 | plain message                    | Talk to the topic's session (group) or the read-only default session.  |
@@ -151,12 +155,12 @@ Messages from a desktop session are prefixed with its label, e.g. `[fineract] bu
 **Swipe-reply** to a message a session sent and the daemon hands your text to _that_ session. The
 bot tells you what happened:
 
-| Acknowledgement                                      | Meaning                                                                                |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `📨 Sent to [x] — it was waiting for this.`          | The agent was blocked in `wait_for_reply`/`telegram_wait_reply`; it got your text now. |
-| `📨 Sent to [x] — pushed straight into the session.` | The session runs in channel mode; your text arrived as its next instruction.           |
-| `📨 Sent to [x] — queued until it next waits.`       | The session is alive but idle; it will read your text the next time it asks for one.   |
-| `⚠️ [x] is no longer running.`                       | That `claude` has exited. Start a new one.                                             |
+| Acknowledgement                                            | Meaning                                                                                |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `📨 Sent to [x] — it was waiting for this.`                | The agent was blocked in `wait_for_reply`/`telegram_wait_reply`; it got your text now. |
+| `📨 Sent to [x] — pushed straight into the session.`       | The session runs in channel mode; your text arrived as its next instruction.           |
+| `📨 Sent to [x] — queued until it next waits for a reply.` | The session is alive but idle; it will read your text the next time it asks for one.   |
+| `⚠️ [x] is no longer running, so it can't receive this.`   | That `claude` has exited. Start a new one.                                             |
 
 `/sessions` lists connected sessions and their mode (📡 live, ⏳ waiting, 📥 inbox).
 
@@ -234,7 +238,11 @@ more reliable on links where `api.telegram.org` itself is lossy (measured 5/5 vs
 1. Get `api_id` and `api_hash` at [my.telegram.org](https://my.telegram.org) and put them in `.env`
    as `TELEGRAM_API_ID` / `TELEGRAM_API_HASH`.
 2. Install Docker Desktop and start it.
-3. Run `pwsh -File scripts/setup.ps1`, or start the container directly:
+3. Run `pwsh -File scripts/setup.ps1`, which starts the container and sets `localApiRoot` in
+   `config.json`. By hand: start the container, then set `"localApiRoot": "http://127.0.0.1:8081"`
+   and restart the daemon. The local server stays off until `localApiRoot` is set, because the
+   daemon sends the bot token to whatever answers on that address. An install whose `config.json`
+   already lists `localApiRoot` keeps it; remove the line if you do not run the container.
 
    ```powershell
    docker run -d --name telegram-bot-api --restart unless-stopped `
@@ -270,14 +278,17 @@ restarted on failure.
 1. **Identity** — Only the owner's Telegram id, only in the owner's private chat or the configured
    forum group. Every other update is dropped **silently**. Before an owner exists, only the
    `/start` handshake is reachable.
-2. **Network** — Outbound only. The IPC listens **exclusively on `127.0.0.1`**. Per-turn tokens
-   are random, handed to that turn's `claude` through a generated MCP config that is deleted when
-   the turn ends, and revoked at the same moment. The one persisted desktop token is useless
-   remotely and cannot choose a recipient.
-3. **Secrets** — The bot token lives only in `.env` (git-ignored) and is stripped from the
-   environment handed to spawned agents.
+2. **Network** — Outbound only. The IPC listens **exclusively on `127.0.0.1`**, accepts only a
+   loopback `Host` and no browser `Origin` (DNS rebinding), and ties every bridge instance to the
+   token it registered with. Per-turn tokens are random, handed to that turn's `claude` through a
+   generated MCP config that is deleted when the turn ends, and revoked at the same moment. The one
+   persisted desktop token is useless remotely and cannot choose a recipient.
+3. **Secrets** — The bot token and the local-server API credentials live only in `.env`
+   (git-ignored) and are stripped from the environment handed to spawned agents.
 4. **Filesystem** — Paths are canonicalised with `realpath`; `..` escapes, symlink/junction escapes,
-   UNC paths and Windows device names are rejected; comparison is case-insensitive on Windows.
+   UNC paths and Windows device names are rejected; comparison is case-insensitive on Windows. The
+   bridge's install folder, `data/` and `config.json` are protected even inside the allowlist: file
+   edits there are blocked, and so are shell commands that name them or run from inside them.
 5. **Hard deny-list** — Disk formatting, shutdown/reboot, registry writes, system-directory edits,
    credential-store access, service/scheduled-task persistence, download-and-execute, firewall and
    Defender tampering, and more — **always, even in `full` mode**.
@@ -286,9 +297,20 @@ restarted on failure.
    capabilities — only you grant them._ Channel events are built only from your own authenticated
    replies, and permission verdicts only from your button taps.
 7. **Rate limiting** — Caps updates per minute and concurrent sessions.
+8. **Fail closed** — The hook exits 2 on any error, and the generated settings set
+   `"onFailure": "block"`, so a crashed, missing or timed-out hook blocks the call instead of
+   letting it through. `onFailure` needs Claude Code 2.1.295 or later; older versions ignore it.
 
-The audit trail (`data/audit.jsonl`) records commands, sessions, files, guardrail blocks, routed
-replies and IPC rejections. Findings and accepted limits: [docs/SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md).
+**What the guardrails do not do.** `Bash` and `PowerShell` run with your Windows user's rights. The
+hook checks them against the deny-list and the protected paths, but it does not confine their file
+paths or their network, and `WebFetch` is not filtered. A prompt-injected agent in `full` mode (or
+in `edit` mode, for any command your own Claude Code settings already allow) could read a file and
+send it out with `curl`, or delete files outside the allowlist. Reading is never hooked either, so
+any session can read `.env` and `data/bridge-token`; the protected paths are write-protected only.
+Keep `full` for trusted work; `ro` is the default for a reason.
+
+The audit trail (`data/audit.jsonl`) records incoming messages (never their text), sessions, files,
+guardrail blocks, routed replies and IPC rejections. Findings and accepted limits: [docs/SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md).
 
 ---
 
@@ -302,7 +324,7 @@ replies and IPC rejections. Findings and accepted limits: [docs/SECURITY-AUDIT.m
 | `ownerId`                      | `0` (unclaimed)            | Your Telegram user id; set by the claim button.                     |
 | `groupId`                      | —                          | Forum supergroup for session topics (`/setgroup`).                  |
 | `allowedDirs`                  | `~/Downloads`, `~/Desktop` | The folder allowlist.                                               |
-| `defaultModel` / `defaultMode` | `sonnet` / `ro`            | Defaults for new sessions and the private-chat session.             |
+| `defaultModel` / `defaultMode` | `sonnet` / `ro`            | Defaults for `/new`. The private-chat session always runs in `ro`.  |
 | `defaultCwd`                   | first allowed dir          | Working directory of the private-chat session.                      |
 | `turnTimeoutMinutes`           | `15`                       | Kill a turn that runs longer.                                       |
 | `hibernateAfterMinutes`        | `30`                       | Idle sessions are hibernated (resumed on the next message).         |
@@ -310,7 +332,7 @@ replies and IPC rejections. Findings and accepted limits: [docs/SECURITY-AUDIT.m
 | `claudeBin`                    | `claude`                   | Path or name of the Claude Code executable.                         |
 | `rateLimitPerMinute`           | `30`                       |                                                                     |
 | `ipcPort`                      | `8765`                     | Fixed loopback port, so the desktop registration survives restarts. |
-| `localApiRoot`                 | `http://127.0.0.1:8081`    | The optional local Bot API server.                                  |
+| `localApiRoot`                 | `""` (off)                 | The optional local Bot API server, e.g. `http://127.0.0.1:8081`.    |
 
 `.env`: `BOT_TOKEN` (required), `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` (optional, local server),
 `LOG_LEVEL` (optional; `debug` adds one line per incoming update and per bridge message, without
@@ -370,8 +392,9 @@ server:telegram-bridge` (not `--channels`), the session is interactive (not `-p`
   inside Claude Code to see the server's status. Organisation policy may block channels.
 - **`claude mcp list` shows the bridge but tools fail.** The daemon is not running, or no owner is
   claimed (409). Start it with `npm start` or the launcher, then `/start` in Telegram.
-- **Big files are compressed although Docker runs.** The local server is probed before each send;
-  check `docker logs telegram-bot-api` and that `.env` has the API credentials.
+- **Big files are compressed although Docker runs.** The local server is only used when
+  `localApiRoot` is set in `config.json`, and its health is re-checked every 30 s; check that, then
+  `docker logs telegram-bot-api` and that `.env` has the API credentials for `setup.ps1`.
 - **Nothing works right after logon.** The daemon retries the Telegram handshake with backoff until
   the network is up; wait a minute or check the log.
 - **The bot sends but never receives.** Check whether Telegram is holding your messages:

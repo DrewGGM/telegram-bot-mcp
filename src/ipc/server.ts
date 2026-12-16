@@ -21,9 +21,13 @@ import { log } from "../logger.js";
 
 /**
  * Loopback-only IPC server for the MCP bridge (§4.1.2). Binds strictly to
- * 127.0.0.1, authenticates every request with a per-session token, and resolves
- * the destination from that token — the caller cannot choose where a message
- * goes (ADR-5). Per-turn tokens live only in memory.
+ * 127.0.0.1, refuses any Host header but its own loopback address (a DNS-
+ * rebinding page in a browser would send its own name) and any request with an
+ * Origin (only browsers send one), authenticates every
+ * request with a per-session token, and resolves the destination from that
+ * token — the caller cannot choose where a message goes (ADR-5). An instance id
+ * only works with a token of the session it was registered under. Per-turn
+ * tokens are revoked when their turn ends.
  */
 
 interface Registered {
@@ -107,6 +111,14 @@ export class IpcServer {
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
+      // The bridge is a Node process: it never sends an Origin, a browser always
+      // does on a cross-site POST.
+      const host = req.headers.host;
+      const loopbackHost = host === `127.0.0.1:${this.boundPort}` || host === `localhost:${this.boundPort}`;
+      if (!loopbackHost || req.headers.origin !== undefined) {
+        audit({ kind: "ipc.rejected", reason: "not a loopback Host or has an Origin" });
+        return json(res, 403, { error: "forbidden" });
+      }
       if (req.method !== "POST") return json(res, 405, { error: "method not allowed" });
 
       const token = req.headers[IPC_TOKEN_HEADER];
@@ -144,7 +156,14 @@ export class IpcServer {
       }
 
       const instanceId = typeof body.instanceId === "string" ? body.instanceId : undefined;
-      const instance = instanceId ? this.instances.get(instanceId) : undefined;
+      // An instance belongs to the session whose token registered it; another
+      // token naming it could read that session's replies or claim its label.
+      const known = instanceId ? this.instances.peek(instanceId) : undefined;
+      if (known && known.sessionId !== reg.sessionId) {
+        audit({ kind: "ipc.rejected", reason: "instance belongs to another session" });
+        return json(res, 403, { error: "forbidden" });
+      }
+      const instance = known ? this.instances.get(known.id) : undefined;
       // Prefix messages from bridge sessions so you can tell who is talking.
       const label = instance ? `[${instance.label}] ` : "";
 
@@ -158,7 +177,9 @@ export class IpcServer {
       }
       if (route === IPC_ROUTES.sendMessage) {
         const messageId = await this.bridge.sendMessage(target, label + String(body.text ?? ""));
-        if (instance && messageId !== undefined) this.instances.claimMessage(messageId, instance.id);
+        if (instance && messageId !== undefined) {
+          this.instances.claimMessage(target.chatId, messageId, instance.id);
+        }
         log.debug({ messageId, instance: instance?.label ?? null }, "bridge message sent");
         const out: SendMessageResult = { ok: true, ...(messageId !== undefined ? { messageId } : {}) };
         return json(res, 200, out);
@@ -166,7 +187,9 @@ export class IpcServer {
       if (route === IPC_ROUTES.sendFile) {
         const caption = body.caption ? label + String(body.caption) : label || undefined;
         const out = await this.bridge.sendFile(target, String(body.path ?? ""), caption);
-        if (instance && out.messageId !== undefined) this.instances.claimMessage(out.messageId, instance.id);
+        if (instance && out.messageId !== undefined) {
+          this.instances.claimMessage(target.chatId, out.messageId, instance.id);
+        }
         return json(res, 200, out);
       }
       if (route === IPC_ROUTES.askUser) {

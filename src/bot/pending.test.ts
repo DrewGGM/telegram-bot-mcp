@@ -20,8 +20,34 @@ describe("PendingQuestions", () => {
     const pq = new PendingQuestions();
     pq.register(["a"]);
     expect(pq.resolve("noise").matched).toBe(false);
-    expect(pq.parse("q:zz:0")).toEqual({ id: "zz", index: 0 });
-    expect(pq.resolve("q:zz:0").matched).toBe(false); // unknown id
+    expect(pq.parse("q:ff:0")).toEqual({ id: "ff", index: 0 });
+    expect(pq.resolve("q:ff:0").matched).toBe(false); // unknown id
+  });
+
+  it("a button left over from before a restart cannot answer a new question", () => {
+    // Old daemon: the first question got some id and the message kept its buttons.
+    const before = new PendingQuestions();
+    const old = before.register(["✅ Allow", "❌ Deny"]);
+    const staleTap = before.callbackData(old.id, 0);
+    // New daemon: a fresh registry asks its first question.
+    const after = new PendingQuestions();
+    const fresh = after.register(["✅ Yes", "❌ No"]);
+    expect(fresh.id).not.toBe(old.id);
+    expect(after.resolve(staleTap).matched).toBe(false);
+    // A counter-style guess does not hit it either.
+    expect(after.resolve("q:1:0").matched).toBe(false);
+    expect(after.size).toBe(1);
+  });
+
+  it("ids are random and keep callback_data within Telegram's 64 bytes", () => {
+    const pq = new PendingQuestions();
+    const ids = new Set(Array.from({ length: 50 }, () => pq.register(["a"]).id));
+    expect(ids.size).toBe(50);
+    for (const id of ids) {
+      expect(id).toMatch(/^[0-9a-f]{16}$/);
+      expect(Buffer.byteLength(pq.callbackData(id, 5))).toBeLessThanOrEqual(64);
+    }
+    pq.clear();
   });
 
   it("out-of-range index does not resolve", () => {

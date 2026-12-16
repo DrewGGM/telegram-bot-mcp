@@ -19,27 +19,16 @@ describe("parseStreamLine", () => {
     expect(parseStreamLine("42")).toEqual([]);
   });
 
-  it("parses a system init event with session id and model", () => {
-    const line = JSON.stringify({
-      type: "system",
-      subtype: "init",
-      session_id: "abc-123",
-      model: "claude-sonnet-4-5",
-    });
-    expect(parseStreamLine(line)).toEqual([
-      { type: "system", sessionId: "abc-123", model: "claude-sonnet-4-5" },
-    ]);
+  it("skips the events the daemon does not use", () => {
+    const lines = [
+      { type: "system", subtype: "init", session_id: "abc-123", model: "claude-sonnet-4-5" },
+      { type: "assistant", message: { content: [{ type: "text", text: "Hello there" }] } },
+      { type: "user", message: { content: [{ type: "tool_result", is_error: true, content: "boom" }] } },
+    ];
+    for (const line of lines) expect(parseStreamLine(JSON.stringify(line))).toEqual([]);
   });
 
-  it("extracts assistant text blocks", () => {
-    const line = JSON.stringify({
-      type: "assistant",
-      message: { content: [{ type: "text", text: "Hello there" }] },
-    });
-    expect(parseStreamLine(line)).toEqual([{ type: "assistant_text", text: "Hello there" }]);
-  });
-
-  it("extracts multiple blocks including a tool_use", () => {
+  it("keeps only the tool_use blocks of an assistant message", () => {
     const line = JSON.stringify({
       type: "assistant",
       message: {
@@ -49,23 +38,9 @@ describe("parseStreamLine", () => {
         ],
       },
     });
-    const events = parseStreamLine(line);
-    expect(events).toHaveLength(2);
-    expect(events[0]).toEqual({ type: "assistant_text", text: "Let me check" });
-    expect(events[1]).toEqual({
-      type: "tool_use",
-      id: "t1",
-      name: "Bash",
-      input: { command: "ls" },
-    });
-  });
-
-  it("parses tool_result from a user event", () => {
-    const line = JSON.stringify({
-      type: "user",
-      message: { content: [{ type: "tool_result", is_error: true, content: "boom" }] },
-    });
-    expect(parseStreamLine(line)).toEqual([{ type: "tool_result", isError: true }]);
+    expect(parseStreamLine(line)).toEqual([
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } },
+    ]);
   });
 
   it("parses a successful result event", () => {
@@ -76,14 +51,12 @@ describe("parseStreamLine", () => {
       session_id: "abc-123",
       is_error: false,
       duration_ms: 1500,
-      total_cost_usd: 0.02,
     });
     const [ev] = parseStreamLine(line) as [ResultEvent];
     expect(ev.type).toBe("result");
     expect(ev.text).toBe("Done.");
     expect(ev.isError).toBe(false);
     expect(ev.durationMs).toBe(1500);
-    expect(ev.costUsd).toBe(0.02);
   });
 
   it("marks a result with an error subtype as an error", () => {
@@ -117,7 +90,7 @@ describe("createLineSplitter", () => {
     const stream =
       JSON.stringify({ type: "system", session_id: "s1" }) +
       "\n" +
-      JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "hi" }] } }) +
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read" }] } }) +
       "\n" +
       JSON.stringify({ type: "result", result: "hi", is_error: false });
     // Feed it in awkward 10-char slices.
@@ -127,7 +100,7 @@ describe("createLineSplitter", () => {
       }
     }
     for (const line of s.flush()) events.push(...parseStreamLine(line));
-    expect(events.map((e) => e.type)).toEqual(["system", "assistant_text", "result"]);
+    expect(events.map((e) => e.type)).toEqual(["tool_use", "result"]);
   });
 });
 

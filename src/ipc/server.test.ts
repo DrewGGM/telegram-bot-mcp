@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { request } from "node:http";
 import { IpcServer } from "./server.js";
 import { ASK_TIMEOUT_ANSWER, IPC_TOKEN_HEADER, type BridgeTarget } from "./protocol.js";
 
@@ -57,6 +58,33 @@ function post(route: string, token: string | undefined, body: unknown, signal?: 
   });
 }
 
+/** POST with an explicit Host header, which fetch does not let us set. */
+function postWithHost(
+  route: string,
+  token: string,
+  host: string,
+  extra: Record<string, string> = {},
+): Promise<number> {
+  const { port } = new URL(url);
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: route,
+        method: "POST",
+        headers: { host, "content-type": "application/json", [IPC_TOKEN_HEADER]: token, ...extra },
+      },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      },
+    );
+    req.on("error", reject);
+    req.end(JSON.stringify({ text: "hi" }));
+  });
+}
+
 async function register(token: string, label = "proj", push = false): Promise<string> {
   const res = await post("/register", token, { label, cwd: "/p", push });
   expect(res.status).toBe(200);
@@ -67,6 +95,20 @@ async function register(token: string, label = "proj", push = false): Promise<st
 describe("IpcServer", () => {
   it("binds to loopback only", () => {
     expect(url.startsWith("http://127.0.0.1:")).toBe(true);
+  });
+
+  it("rejects a foreign Host header even with a valid token (DNS rebinding)", async () => {
+    calls = [];
+    const token = server.registerSession("s-host", { chatId: 3 });
+    const { port } = new URL(url);
+    expect(await postWithHost("/send_message", token, `evil.example:${port}`)).toBe(403);
+    expect(await postWithHost("/send_message", token, "127.0.0.1:1")).toBe(403);
+    // A browser page on this machine always sends an Origin.
+    const origin = { origin: "http://evil.example" };
+    expect(await postWithHost("/send_message", token, `127.0.0.1:${port}`, origin)).toBe(403);
+    expect(calls).toHaveLength(0);
+    expect(await postWithHost("/send_message", token, `localhost:${port}`)).toBe(200);
+    expect(await postWithHost("/send_message", token, `127.0.0.1:${port}`)).toBe(200);
   });
 
   it("rejects requests without a token (403)", async () => {
@@ -165,7 +207,7 @@ describe("bridge instances over IPC", () => {
     const id = await register(token, "fineract");
     await post("/send_message", token, { text: "build done", instanceId: id });
     expect(calls[0]!.arg).toBe("[fineract] build done");
-    expect(server.instances.ownerOfMessage(4242)?.id).toBe(id);
+    expect(server.instances.ownerOfMessage(1, 4242)?.id).toBe(id);
   });
 
   it("/presence updates the waiting flag", async () => {
@@ -213,6 +255,24 @@ describe("bridge instances over IPC", () => {
     const token = server.registerSession("s-unk", { chatId: 1 });
     expect((await post("/wait_reply", token, { instanceId: "nope" })).status).toBe(404);
     expect((await post("/presence", token, { instanceId: "nope", waiting: true })).status).toBe(404);
+  });
+
+  it("an instance id only works with a token of its own session", async () => {
+    calls = [];
+    const owner = server.registerSession("s-own", { chatId: 1 });
+    const id = await register(owner, "victim");
+    const other = server.registerSession("s-other", { chatId: 2 });
+    server.registerPersistent("global", "tok-global-x", () => ({ chatId: 1 }));
+    for (const token of [other, "tok-global-x"]) {
+      expect((await post("/wait_reply", token, { instanceId: id, timeoutMs: 1 })).status).toBe(403);
+      expect((await post("/presence", token, { instanceId: id, waiting: true })).status).toBe(403);
+      expect((await post("/send_message", token, { text: "x", instanceId: id })).status).toBe(403);
+    }
+    expect(calls).toHaveLength(0);
+    expect(server.instances.peek(id)!.waiting).toBe(false);
+    // The owning token still works.
+    expect((await post("/send_message", owner, { text: "ok", instanceId: id })).status).toBe(200);
+    expect(calls[0]!.arg).toBe("[victim] ok");
   });
 
   it("revoking a per-turn session forgets its instances; the desktop one survives", async () => {

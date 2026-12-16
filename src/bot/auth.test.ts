@@ -41,8 +41,16 @@ describe("decideAuth", () => {
       expect(decideAuth({ userId: OWNER, chatId: OWNER }, ctx)).toBe("allow");
     });
 
-    it("drops any group message", () => {
-      expect(decideAuth({ userId: OWNER, chatId: GROUP }, ctx)).toBe("drop");
+    it("narrows the owner in a group to setup (only /setgroup passes the middleware)", () => {
+      expect(decideAuth({ userId: OWNER, chatId: GROUP }, ctx)).toBe("setup");
+    });
+
+    it("drops a non-owner in a group", () => {
+      expect(decideAuth({ userId: 999, chatId: GROUP }, ctx)).toBe("drop");
+    });
+
+    it("drops the owner in someone else's private chat", () => {
+      expect(decideAuth({ userId: OWNER, chatId: 222 }, ctx)).toBe("drop");
     });
   });
 

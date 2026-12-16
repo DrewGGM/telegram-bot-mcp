@@ -30,7 +30,9 @@ function buildGuardrailSettings(): unknown {
       PreToolUse: [
         {
           matcher: GUARDED_TOOLS,
-          hooks: [{ type: "command", command: hookCommand(), timeout: 15 }],
+          // Without onFailure a hook that crashes, cannot start or times out lets
+          // the tool run (Claude Code >= 2.1.295 honours "block").
+          hooks: [{ type: "command", command: hookCommand(), timeout: 15, onFailure: "block" }],
         },
       ],
     },

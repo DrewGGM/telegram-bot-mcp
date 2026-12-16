@@ -6,7 +6,7 @@ import { z } from "zod";
 export const SessionMode = z.enum(["ro", "edit", "full"]);
 export type SessionMode = z.infer<typeof SessionMode>;
 
-const ConfigSchema = z.object({
+export const ConfigSchema = z.object({
   /** Telegram user id of the single allowed user. 0 = not configured yet (bot refuses everything). */
   ownerId: z.number().int().default(0),
   /** Forum supergroup used for session topics. Optional until M2 setup is done. */
@@ -33,11 +33,14 @@ const ConfigSchema = z.object({
    */
   ipcPort: z.number().int().min(1024).max(65535).default(8765),
   /**
-   * Optional local Bot API server. Every outgoing call is tried there first
-   * (more reliable, and uploads up to 2000 MB); when it is not running the
-   * daemon falls back to the cloud API, so this is never a hard dependency.
+   * Optional local Bot API server, e.g. "http://127.0.0.1:8081". Every
+   * outgoing call is tried there first (more reliable, and uploads up to
+   * 2000 MB); when it is not running the daemon falls back to the cloud API,
+   * so this is never a hard dependency. Empty (the default) turns it off: the
+   * bot token is in every request URL, so it is only sent to a server you
+   * configured. scripts/setup.ps1 sets it when it starts the container.
    */
-  localApiRoot: z.string().default("http://127.0.0.1:8081"),
+  localApiRoot: z.string().default(""),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;
@@ -53,9 +56,18 @@ const PROJECT_ROOT = path.resolve(path.join(import.meta.dirname, "..", ".."));
 export const DATA_DIR = process.env.TBM_DATA_DIR
   ? path.resolve(process.env.TBM_DATA_DIR)
   : path.join(PROJECT_ROOT, "data");
-const CONFIG_PATH = process.env.TBM_CONFIG_PATH
+export const CONFIG_PATH = process.env.TBM_CONFIG_PATH
   ? path.resolve(process.env.TBM_CONFIG_PATH)
   : path.join(PROJECT_ROOT, "config.json");
+
+/**
+ * The bridge's own files: its install dir (code, .env, the guardrail hook),
+ * its state dir and its config file. Sessions may never write them, even when
+ * they sit inside an allowed directory; see security/hook.ts.
+ */
+export function protectedPaths(): string[] {
+  return [PROJECT_ROOT, DATA_DIR, CONFIG_PATH];
+}
 
 export function loadConfig(): Config {
   mkdirSync(DATA_DIR, { recursive: true });

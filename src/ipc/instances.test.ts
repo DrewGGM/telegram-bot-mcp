@@ -8,6 +8,8 @@ import { InstanceRegistry, LIVENESS_MS } from "./instances.js";
  * disappears into a connection nobody is reading.
  */
 const desktop = (label: string, cwd = "/x") => ({ label, cwd, sessionId: "global" });
+const CHAT = 555;
+const GROUP = -1001;
 
 describe("InstanceRegistry", () => {
   it("mints distinct, unguessable ids", () => {
@@ -22,11 +24,24 @@ describe("InstanceRegistry", () => {
     const r = new InstanceRegistry();
     const a = r.register(desktop("a"));
     const b = r.register({ label: "b", cwd: "/b", sessionId: "s7" });
-    r.claimMessage(1001, a.id);
-    r.claimMessage(1002, b.id);
-    expect(r.ownerOfMessage(1001)).toMatchObject({ id: a.id, sessionId: "global", alive: true });
-    expect(r.ownerOfMessage(1002)).toMatchObject({ id: b.id, sessionId: "s7" });
-    expect(r.ownerOfMessage(9999)).toBeUndefined();
+    r.claimMessage(CHAT, 1001, a.id);
+    r.claimMessage(CHAT, 1002, b.id);
+    expect(r.ownerOfMessage(CHAT, 1001)).toMatchObject({ id: a.id, sessionId: "global", alive: true });
+    expect(r.ownerOfMessage(CHAT, 1002)).toMatchObject({ id: b.id, sessionId: "s7" });
+    expect(r.ownerOfMessage(CHAT, 9999)).toBeUndefined();
+  });
+
+  it("keys messages by chat: the same message id in another chat is another message", () => {
+    const r = new InstanceRegistry();
+    const a = r.register(desktop("a"));
+    r.claimMessage(CHAT, 42, a.id);
+    expect(r.ownerOfMessage(CHAT, 42)?.id).toBe(a.id);
+    // A forum-topic message with the same number is not the private-chat one.
+    expect(r.ownerOfMessage(GROUP, 42)).toBeUndefined();
+    const b = r.register({ label: "b", cwd: "/b", sessionId: "s1" });
+    r.claimMessage(GROUP, 42, b.id);
+    expect(r.ownerOfMessage(GROUP, 42)?.id).toBe(b.id);
+    expect(r.ownerOfMessage(CHAT, 42)?.id).toBe(a.id);
   });
 
   it("queues a reply when nobody is waiting, and hands it over later", async () => {
@@ -93,22 +108,22 @@ describe("InstanceRegistry", () => {
   it("tracks what the bridge reports about itself", () => {
     const r = new InstanceRegistry();
     const a = r.register({ ...desktop("a"), push: true });
-    r.claimMessage(5, a.id);
-    expect(r.ownerOfMessage(5)).toMatchObject({ push: true, waiting: false });
+    r.claimMessage(CHAT, 5, a.id);
+    expect(r.ownerOfMessage(CHAT, 5)).toMatchObject({ push: true, waiting: false });
     r.setPresence(a.id, { waiting: true });
-    expect(r.ownerOfMessage(5)).toMatchObject({ waiting: true });
+    expect(r.ownerOfMessage(CHAT, 5)).toMatchObject({ waiting: true });
     r.setPresence(a.id, { waiting: false, push: false });
-    expect(r.ownerOfMessage(5)).toMatchObject({ push: false, waiting: false });
+    expect(r.ownerOfMessage(CHAT, 5)).toMatchObject({ push: false, waiting: false });
   });
 
   it("considers a bridge dead once it stops polling", () => {
     const r = new InstanceRegistry();
     const a = r.register(desktop("a"));
-    r.claimMessage(9, a.id);
+    r.claimMessage(CHAT, 9, a.id);
     const later = Date.now() + LIVENESS_MS + 1;
     expect(r.isAlive(a.id)).toBe(true);
     expect(r.isAlive(a.id, later)).toBe(false);
-    expect(r.ownerOfMessage(9, later)?.alive).toBe(false);
+    expect(r.ownerOfMessage(CHAT, 9, later)?.alive).toBe(false);
     // A poll brings it back.
     r.get(a.id);
     expect(r.isAlive(a.id)).toBe(true);
@@ -118,12 +133,12 @@ describe("InstanceRegistry", () => {
     const r = new InstanceRegistry();
     const turn = r.register({ label: "turn", cwd: "/t", sessionId: "s3" });
     const desk = r.register(desktop("desk"));
-    r.claimMessage(77, turn.id);
+    r.claimMessage(CHAT, 77, turn.id);
     expect(r.dropBySession("s3")).toBe(1);
     expect(r.peek(turn.id)).toBeUndefined();
     expect(r.peek(desk.id)).toBeDefined();
     // The message is still attributed, so the bot can route the reply sensibly.
-    expect(r.ownerOfMessage(77)).toMatchObject({ sessionId: "s3", alive: false });
+    expect(r.ownerOfMessage(CHAT, 77)).toMatchObject({ sessionId: "s3", alive: false });
   });
 
   it("prunes idle sessions but spares ones still waiting", async () => {
@@ -142,15 +157,20 @@ describe("InstanceRegistry edge cases", () => {
   it("keeps the message map bounded by evicting the oldest claim", () => {
     const r = new InstanceRegistry();
     const a = r.register({ label: "a", cwd: "/a", sessionId: "global" });
-    for (let i = 1; i <= 2001; i++) r.claimMessage(i, a.id);
-    expect(r.ownerOfMessage(1)).toBeUndefined();
-    expect(r.ownerOfMessage(2001)?.id).toBe(a.id);
+    for (let i = 1; i <= 2001; i++) r.claimMessage(CHAT, i, a.id);
+    expect(r.ownerOfMessage(CHAT, 1)).toBeUndefined();
+    expect(r.ownerOfMessage(CHAT, 2001)?.id).toBe(a.id);
   });
 
   it("attributes a message claimed for an unknown instance to a generic label", () => {
     const r = new InstanceRegistry();
-    r.claimMessage(3, "ghost");
-    expect(r.ownerOfMessage(3)).toMatchObject({ label: "claude", sessionId: "", alive: false, push: false });
+    r.claimMessage(CHAT, 3, "ghost");
+    expect(r.ownerOfMessage(CHAT, 3)).toMatchObject({
+      label: "claude",
+      sessionId: "",
+      alive: false,
+      push: false,
+    });
   });
 
   it("falls back to a generic label and resolves an already-aborted wait at once", async () => {

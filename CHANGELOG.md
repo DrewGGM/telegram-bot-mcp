@@ -4,6 +4,40 @@ All notable changes to this project are documented here. This repository doubles
 as the public build report — each milestone from the design blueprint is landed
 and validated below.
 
+## [Unreleased]
+
+### Fixed
+
+- **Plain messages in the private chat always answered "The turn ended with an error."**
+  Claude Code deletes old transcripts, so `--resume` of the default session failed on every
+  turn from 2026-09-30 on. A turn whose conversation no longer exists now starts a new one
+  and answers, instead of failing forever.
+- `/setgroup` never worked: every group update was dropped while no group was set.
+- 400/403 answers from Telegram were retried three times.
+- `/config` was rejected by Telegram when a folder path contained `_`.
+- `register-global-mcp --dry-run` created files and printed the token.
+
+### Security
+
+Findings 8–13 of [docs/SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md):
+
+- **The guardrail could be switched off from inside its own allowlist.** The install folder,
+  `data/` and `config.json` are now protected even when an allowed folder contains them.
+- **The hook failed open** on a crash, a missing script or a timeout; it now blocks.
+- **The bot token was sent to whatever answered on 127.0.0.1:8081.** The local Bot API server is
+  now off until `localApiRoot` is set (`setup.ps1` sets it).
+- Spawned sessions no longer receive the local-server API credentials or the IPC token.
+- Old buttons can no longer answer new questions; long permission prompts show their end;
+  replies are matched by chat and message; `/panic` ends the whole process tree on Windows; the
+  IPC checks `Host`, `Origin` and the instance's session; uploads never overwrite or save an
+  error body; the deny-list covers more encodings, disk and registry commands.
+- The README no longer claims shell commands are confined to the allowlist: they are not.
+
+### Removed
+
+- Unused code: stream events nothing consumed (`system`, assistant text, tool results, cost),
+  `DaemonError.unreachable`, `registeredAt`, `PollingStats.lastOkAt`.
+
 ## [0.3.1] — 2026-10-26
 
 ### Fixed

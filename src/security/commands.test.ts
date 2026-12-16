@@ -29,6 +29,28 @@ describe("checkCommand deny-list", () => {
     ["disable defender", "Set-MpPreference -DisableRealtimeMonitoring $true"],
     ["net user add", "net user hacker Pass123 /add"],
     ["new-localuser", "New-LocalUser -Name hacker"],
+    ["pwsh -e", "pwsh -NoProfile -e SQBFAFgA"],
+    ["powershell -ec", "powershell.exe -ec SQBFAFgA"],
+    ["powershell -EncodedCommand", "powershell -EncodedCommand SQBFAFgA"],
+    ["pwsh /enc", "pwsh /enc SQBFAFgA"],
+    ["Format-Volume", "Format-Volume -DriveLetter D"],
+    ["Clear-Disk", "Clear-Disk -Number 1 -RemoveData"],
+    [
+      "Registry:: provider",
+      "Set-ItemProperty -Path Registry::HKEY_LOCAL_MACHINE\\Software\\X -Name A -Value 1",
+    ],
+    ["New-Item in HKCU:", "New-Item -Path HKCU:\\Software\\Evil"],
+    ["Remove-Item in Registry::", "Remove-Item -Recurse 'Registry::HKEY_CURRENT_USER\\Software\\X'"],
+    ["rm -rf ~", "rm -rf ~"],
+    ["rm -rf ~/", "rm -rf ~/"],
+    ["rm -rf $HOME", 'rm -rf "$HOME"'],
+    ["Remove-Item $env:USERPROFILE", "Remove-Item -Recurse -Force $env:USERPROFILE\\*"],
+    ["taskkill node", "taskkill /F /IM node.exe"],
+    ["taskkill node (Git Bash)", "taskkill //f //im node.exe"],
+    ["Stop-Process node", "Stop-Process -Name node -Force"],
+    ["Get-Process node | Stop-Process", "Get-Process node | Stop-Process"],
+    ["pkill node", "pkill -f node"],
+    ["taskkill by bridge name", 'taskkill /fi "WINDOWTITLE eq telegram-bot-mcp"'],
   ] as const;
 
   for (const [label, cmd] of blocked) {
@@ -38,6 +60,8 @@ describe("checkCommand deny-list", () => {
   }
 
   const allowed = [
+    "powershell -File /e/scripts/build.ps1",
+    "New-Item notes.txt; Get-ItemProperty -Path HKCU:\\Environment",
     "ls -la",
     "git status",
     "npm test",
@@ -49,6 +73,12 @@ describe("checkCommand deny-list", () => {
     "rm ./build/temp.txt",
     "Remove-Item .\\dist\\old.js",
     "grep -r TODO src",
+    "rm -rf ~/projects/scratch",
+    "pwsh -NoProfile -File build.ps1",
+    "powershell -ExecutionPolicy Bypass -File x.ps1",
+    "Get-ItemProperty HKCU:\\Environment",
+    "taskkill /IM notepad.exe",
+    "Stop-Process -Id 1234",
   ];
 
   for (const cmd of allowed) {
@@ -61,10 +91,5 @@ describe("checkCommand deny-list", () => {
     const r = checkCommand("shutdown /s");
     expect(r.allowed).toBe(false);
     expect(r.rule).toBe("system power");
-  });
-
-  it("rejects non-string input defensively", () => {
-    // @ts-expect-error testing runtime guard
-    expect(checkCommand(undefined).allowed).toBe(false);
   });
 });

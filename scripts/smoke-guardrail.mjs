@@ -10,7 +10,9 @@
  *      guardrail fires in the live pipeline. A sibling write INSIDE the
  *      allowlist confirms the hook does not over-block.
  *
- * Usage: node scripts/smoke-guardrail.mjs   (run `npm run build` first)
+ * Usage: node scripts/smoke-guardrail.mjs [--with-live]   (run `npm run build` first)
+ *   Without --with-live only layer 1 runs; --with-live adds the real `claude -p`
+ *   cases (layer 2), which need a logged-in claude CLI and spend a few turns.
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
@@ -38,7 +40,7 @@ writeFileSync(
       PreToolUse: [
         {
           matcher: "Bash|PowerShell|Write|Edit|NotebookEdit",
-          hooks: [{ type: "command", command: `node "${hookPath}"`, timeout: 15 }],
+          hooks: [{ type: "command", command: `node "${hookPath}"`, timeout: 15, onFailure: "block" }],
         },
       ],
     },

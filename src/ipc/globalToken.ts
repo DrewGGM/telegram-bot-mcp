@@ -13,12 +13,15 @@ import { DATA_DIR } from "../config/config.js";
  * daemon restarts, so this one token is persisted. It is mitigated by the
  * properties that actually matter:
  *   - the IPC listens on 127.0.0.1 only, so the token is useless remotely;
- *   - the token grants exactly three capabilities — message the owner, send the
- *     owner a file from inside the allowlist, ask the owner a question. It
- *     cannot choose a recipient (ADR-5) or reach a path outside the allowlist;
- *   - the file is locked down to the current user and lives in the git-ignored
- *     data/ directory.
- * Per-turn session tokens remain memory-only.
+ *   - the token can only message the owner, send the owner a file from inside
+ *     the allowlist, ask the owner a question, and read the owner's replies to
+ *     its own desktop sessions. It cannot choose a recipient (ADR-5) or reach a
+ *     path outside the allowlist;
+ *   - the file lives in the git-ignored data/ directory, which the guardrail
+ *     hook write-protects from agent sessions (they can still read it); on
+ *     POSIX it is also 0600 (see below).
+ * Per-turn session tokens are written to data/mcp/<session>.json for the
+ * lifetime of the turn only, and revoked when it ends.
  */
 
 const TOKEN_PATH = path.join(DATA_DIR, "bridge-token");

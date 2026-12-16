@@ -21,7 +21,7 @@ describe("pollingWatchdog", () => {
           signal.addEventListener("abort", () => reject(new Error("aborted")));
         }),
     );
-    const stats = { lastOkAt: 0, consecutiveFailures: 0 };
+    const stats = { consecutiveFailures: 0 };
     const started = Date.now();
     await expect(pollingWatchdog(stats, 50)(prev as any, "getUpdates", { timeout: 0 })).rejects.toThrow(
       "aborted",
@@ -35,15 +35,14 @@ describe("pollingWatchdog", () => {
   });
 
   it("records success and resets the failure count", async () => {
-    const stats = { lastOkAt: 0, consecutiveFailures: 3 };
+    const stats = { consecutiveFailures: 3 };
     const prev = vi.fn(async () => ({ ok: true, result: [] }));
     await pollingWatchdog(stats)(prev as any, "getUpdates", { timeout: 30 });
     expect(stats.consecutiveFailures).toBe(0);
-    expect(stats.lastOkAt).toBeGreaterThan(0);
   });
 
   it("does not count a deliberate stop as a failure", async () => {
-    const stats = { lastOkAt: 0, consecutiveFailures: 0 };
+    const stats = { consecutiveFailures: 0 };
     const stop = new AbortController();
     const prev = vi.fn(
       (_m: string, _p: unknown, signal: AbortSignal) =>
@@ -62,7 +61,7 @@ describe("pollingWatchdog", () => {
     // AbortSignal.any rejects it, which made every getUpdates throw.
     const stop = new PolyfillAbortController();
     const prev = vi.fn(async () => ({ ok: true, result: [] }));
-    const stats = { lastOkAt: 0, consecutiveFailures: 0 };
+    const stats = { consecutiveFailures: 0 };
     await expect(
       pollingWatchdog(stats)(prev as any, "getUpdates", { timeout: 30 }, stop.signal as any),
     ).resolves.toEqual({ ok: true, result: [] });

@@ -9,6 +9,7 @@ import {
   CHANNEL_NOTIFICATION,
   PERMISSION_REQUEST_NOTIFICATION,
   PERMISSION_VERDICT_NOTIFICATION,
+  permissionQuestion,
 } from "./server.js";
 
 /**
@@ -110,6 +111,15 @@ describe("telegram-bridge MCP server", () => {
     ]);
   });
 
+  it("ask_user's description and schema agree on 1-6 options", async () => {
+    const { tools } = await client.listTools();
+    const ask = tools.find((t) => t.name === "telegram_ask_user")!;
+    expect(ask.description).toMatch(/1-6 short options/);
+    const options = (ask.inputSchema.properties as Record<string, { minItems?: number; maxItems?: number }>)
+      .options!;
+    expect(options).toMatchObject({ minItems: 1, maxItems: 6 });
+  });
+
   it("declares itself as a Claude Code channel with permission relay", () => {
     const experimental = client.getServerCapabilities()?.experimental ?? {};
     expect(experimental).toHaveProperty("claude/channel");
@@ -207,3 +217,26 @@ describe("telegram-bridge MCP server", () => {
     expect((ask.payload as { question: string }).question).toMatch(/abcde/);
   }, 15_000);
 }, 30_000);
+
+describe("permission prompt text", () => {
+  const base = { request_id: "abcde", tool_name: "Bash", description: "Clean up" };
+
+  it("shows a short input whole, unmarked", () => {
+    const q = permissionQuestion({ ...base, input_preview: '{"command":"ls"}' });
+    expect(q).toContain('{"command":"ls"}');
+    expect(q).not.toMatch(/TRUNCATED/);
+  });
+
+  it("never hides the end of a long input behind a cut", () => {
+    const input = `{"command":"echo ${"a".repeat(5000)}; Remove-Item -Recurse C:\\Users"}`;
+    const q = permissionQuestion({ ...base, input_preview: input });
+    expect(q).toContain("Remove-Item -Recurse"); // the dangerous tail is visible
+    expect(q.startsWith("🔐 Permission request · Bash")).toBe(true);
+    expect(q).toMatch(/TRUNCATED/);
+    expect(q).toContain(`${input.length} characters`);
+    expect(q).toMatch(/characters omitted/);
+    expect(q).toContain("abcde");
+    // Still one Telegram message, with room for the [label] prefix.
+    expect(q.length).toBeLessThanOrEqual(4000);
+  });
+});

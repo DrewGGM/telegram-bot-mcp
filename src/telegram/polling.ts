@@ -23,7 +23,6 @@ export const POLL_MARGIN_MS = 15_000;
 const DEFAULT_SERVER_TIMEOUT_S = 30;
 
 export interface PollingStats {
-  lastOkAt: number;
   consecutiveFailures: number;
 }
 
@@ -34,7 +33,7 @@ interface SignalLike {
 }
 
 export function pollingWatchdog(
-  stats: PollingStats = { lastOkAt: 0, consecutiveFailures: 0 },
+  stats: PollingStats = { consecutiveFailures: 0 },
   marginMs: number = POLL_MARGIN_MS,
 ): Transformer {
   return async (prev, method, payload, signal) => {
@@ -59,7 +58,6 @@ export function pollingWatchdog(
       if (stats.consecutiveFailures > 0) {
         log.info({ after: stats.consecutiveFailures }, "long polling recovered");
       }
-      stats.lastOkAt = Date.now();
       stats.consecutiveFailures = 0;
       return res;
     } catch (err) {

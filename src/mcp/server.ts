@@ -35,7 +35,10 @@ const DEFAULT_WAIT_SECONDS = 300;
 const MAX_WAIT_SECONDS = 1800;
 /** Each long-poll is shorter than the daemon's liveness window, so a live bridge is never mistaken for a dead one. */
 const POLL_TIMEOUT_MS = 55_000;
-const MAX_PREVIEW_CHARS = 900;
+/** One Telegram message is 4096; this leaves room for the daemon's `[label] ` prefix. */
+const MAX_QUESTION_CHARS = 4000;
+/** Never show less of a cut tool input than this, even if the question then spans two messages. */
+const MIN_PREVIEW_CHARS = 600;
 const ALLOW_LABEL = "✅ Allow";
 const DENY_LABEL = "❌ Deny";
 
@@ -71,6 +74,44 @@ const PermissionRequest = z.object({
     input_preview: z.string().optional().default(""),
   }),
 });
+
+export interface PermissionRequestParams {
+  request_id: string;
+  tool_name: string;
+  description: string;
+  input_preview: string;
+}
+
+/**
+ * The Telegram text for a permission prompt. The owner approves what they
+ * read, so a tool input too long for one message is never silently cut: it is
+ * shown as its start and its end (where a `; Remove-Item ...` would be),
+ * clearly marked as truncated, with the full length.
+ */
+export function permissionQuestion(params: PermissionRequestParams): string {
+  const header = [`🔐 Permission request · ${params.tool_name}`, params.description]
+    .filter(Boolean)
+    .join("\n");
+  const footer = `\nAnswer here or in the terminal (request ${params.request_id}).`;
+  const input = params.input_preview;
+  const room = MAX_QUESTION_CHARS - header.length - footer.length - 2;
+  let preview = input;
+  if (input.length > room) {
+    const notice =
+      `⚠️ TRUNCATED: the preview is ${input.length} characters; showing its start and its end. ` +
+      "Check the terminal if in doubt.";
+    const keep = Math.max(room - notice.length - 60, MIN_PREVIEW_CHARS);
+    const head = Math.ceil(keep / 2);
+    const tail = keep - head;
+    preview = [
+      notice,
+      input.slice(0, head),
+      `[… ${input.length - head - tail} characters omitted …]`,
+      input.slice(input.length - tail),
+    ].join("\n");
+  }
+  return [header, preview ? `\n${preview}` : "", footer].filter(Boolean).join("\n");
+}
 
 function instructionsFor(push: boolean): string {
   const base =
@@ -213,7 +254,7 @@ export function createBridge(opts: BridgeOptions): Bridge {
     {
       title: "Ask the owner a question with buttons",
       description:
-        "Ask the owner a question and wait for their answer. Provide 2-6 short options; the owner taps " +
+        "Ask the owner a question and wait for their answer. Provide 1-6 short options; the owner taps " +
         "one. Returns the chosen option. Use it for confirmations or decisions.",
       inputSchema: {
         question: z.string().min(1).describe("The question to ask."),
@@ -262,18 +303,7 @@ export function createBridge(opts: BridgeOptions): Bridge {
   // approval dialog opens. The owner answers with a button on Telegram; the
   // terminal dialog stays live and whichever answer comes first wins.
   server.server.setNotificationHandler(PermissionRequest, async ({ params }) => {
-    const preview =
-      params.input_preview.length > MAX_PREVIEW_CHARS
-        ? `${params.input_preview.slice(0, MAX_PREVIEW_CHARS)}…`
-        : params.input_preview;
-    const question = [
-      `🔐 Permission request · ${params.tool_name}`,
-      params.description,
-      preview ? `\n${preview}` : "",
-      `\nAnswer here or in the terminal (request ${params.request_id}).`,
-    ]
-      .filter(Boolean)
-      .join("\n");
+    const question = permissionQuestion(params);
     try {
       const res = await daemon.askUser({ question, options: [ALLOW_LABEL, DENY_LABEL], instanceId });
       if (res.answer === null) return; // nobody tapped; the terminal dialog is still open

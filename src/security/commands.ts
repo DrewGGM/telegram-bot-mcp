@@ -19,7 +19,10 @@ interface DenyRule {
 }
 
 const DENY_RULES: DenyRule[] = [
-  { name: "disk destruction", pattern: /\b(format(\.com)?\s+[a-z]:|diskpart|mkfs(\.\w+)?|fdisk|dd\s+if=)/i },
+  {
+    name: "disk destruction",
+    pattern: /\b(format(\.com)?\s+[a-z]:|diskpart|mkfs(\.\w+)?|fdisk|dd\s+if=|format-volume|clear-disk)/i,
+  },
   {
     name: "system power",
     pattern: /\b(shutdown(\.exe)?\b|restart-computer|stop-computer|reboot\b|logoff\b)/i,
@@ -27,7 +30,7 @@ const DENY_RULES: DenyRule[] = [
   {
     name: "registry write",
     pattern:
-      /\b(reg(\.exe)?\s+(add|delete|import)|regedit(\s|$)|(set|new|remove)-itemproperty\s+[^|]*hk(lm|cu|:))/i,
+      /\b(reg(\.exe)?\s+(add|delete|import)|regedit(\s|$)|(set|new|remove|rename|copy|move|clear)-item(property)?\s+[^|;&]*(\bhk(lm|cu|cr|u|cc):|registry::))/i,
   },
   {
     name: "persistence (services/tasks)",
@@ -47,9 +50,20 @@ const DENY_RULES: DenyRule[] = [
     pattern: /\b(rm|del|erase|rmdir|rd|remove-item)\b[^|&;]*(\s|["'])([a-z]:[\\/]|[\\/])(\s|["']|\*|$|-)/i,
   },
   {
+    name: "recursive delete of the home folder",
+    pattern:
+      /\b(rm|del|erase|rmdir|rd|remove-item)\b[^|&;]*(\s|["'])(~|\$home|\$\{home\}|%userprofile%|\$env:userprofile)[\\/]?(\*)?(\s|["']|$)/i,
+  },
+  {
     name: "download-and-execute",
     pattern:
-      /\b(iex\b|invoke-expression|powershell[^|]*-enc(odedcommand)?\b|(curl|wget|iwr|invoke-webrequest)[^|]*\|\s*(sh|bash|pwsh|powershell|iex|node|python))/i,
+      /\b(iex\b|invoke-expression|(curl|wget|iwr|invoke-webrequest)[^|]*\|\s*(sh|bash|pwsh|powershell|iex|node|python))/i,
+  },
+  {
+    // Any prefix PowerShell accepts for -EncodedCommand (-e, -ec, -en … -encodedcommand), with - or /.
+    name: "encoded command",
+    pattern:
+      /\b(pwsh|powershell)(\.exe)?\b[^|;&]*\s[-/](e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?=\s|$)/i,
   },
   {
     name: "credential access",
@@ -66,13 +80,14 @@ const DENY_RULES: DenyRule[] = [
     pattern: /\b(net\s+(user|localgroup)\b[^|&;]*(\/add|\/delete)|new-localuser|add-localgroupmember)\b/i,
   },
   {
+    // The daemon is a plain node.exe, so killing node by name kills the bridge too.
     name: "shutdown of this bridge",
-    pattern: /\b(stop-process|taskkill)\b[^|&;]*(telegram-bot-mcp|tbm-daemon)/i,
+    pattern:
+      /\b(taskkill\b[^|&;]*[-/]im\s+["']?node(\.exe)?\b|(stop-process|spps|kill)\b[^|&;]*-n(ame)?\s+["']?node\b|(get-process|gps|ps)\s+(-n(ame)?\s+)?["']?node\b[^;&]*\|\s*(stop-process|spps|kill)\b|(pkill|killall)\b[^|&;]*\bnode\b|(stop-process|taskkill)\b[^|&;]*telegram-bot-mcp)/i,
   },
 ];
 
 export function checkCommand(command: string): CommandCheck {
-  if (typeof command !== "string") return { allowed: false, rule: "non-string command" };
   for (const rule of DENY_RULES) {
     if (rule.pattern.test(command)) {
       return { allowed: false, rule: rule.name };

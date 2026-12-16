@@ -32,6 +32,8 @@ function Step($n, $msg) { Write-Host "`n[$n] $msg" -ForegroundColor Cyan }
 function Ok($msg)       { Write-Host "    OK  $msg" -ForegroundColor Green }
 function Warn($msg)     { Write-Host "    !!  $msg" -ForegroundColor Yellow }
 
+$localApiRootChanged = $false
+
 try {
   # ---- 1. prerequisites -----------------------------------------------------
   Step 1 "Checking prerequisites"
@@ -95,7 +97,16 @@ try {
       }
       Start-Sleep -Seconds 5
       $up = (docker ps --filter "name=telegram-bot-api" --format "{{.Status}}")
-      if ($up) { Ok "local Bot API server: $up" } else { Warn "container did not stay up; check: docker logs telegram-bot-api" }
+      if ($up) {
+        Ok "local Bot API server: $up"
+        # localApiRoot is off by default because the bot token travels in every
+        # request URL; point the daemon at the server only now that it is ours.
+        $changed = node --input-type=module -e "const m = await import('./dist/config/config.js'); const c = m.loadConfig(); if (c.localApiRoot !== process.argv[1]) { c.localApiRoot = process.argv[1]; m.saveConfig(c); console.log('changed'); }" "http://127.0.0.1:8081"
+        if ($LASTEXITCODE -ne 0) { throw "Could not set localApiRoot in config.json" }
+        if ($changed -eq "changed") { $localApiRootChanged = $true; Ok "config.json: localApiRoot = http://127.0.0.1:8081" }
+        else { Ok "config.json already points at it" }
+      }
+      else { Warn "container did not stay up; check: docker logs telegram-bot-api" }
     }
   }
 
@@ -114,7 +125,11 @@ try {
   Step 7 "Starting the daemon"
   $running = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -and $_.CommandLine -like "*dist*main.js*" -and $_.Name -eq "node.exe" }
-  if ($running) { Ok "already running (pid $($running.ProcessId))" }
+  if ($running) {
+    Ok "already running (pid $($running.ProcessId))"
+    # The daemon keeps its config in memory and would write the old value back.
+    if ($localApiRootChanged) { Warn "Restart the daemon so it uses the local Bot API server." }
+  }
   else {
     wscript (Join-Path $PSScriptRoot "tbm-launch.vbs")
     Start-Sleep -Seconds 10

@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
-import type { Config } from "../config/config.js";
+import path from "node:path";
+import { protectedPaths, type Config } from "../config/config.js";
 import type { Session, SessionStore } from "./store.js";
 import { buildClaudeArgs } from "./cli.js";
 import { parseStreamLine, createLineSplitter, summarizeToolUse } from "./stream.js";
@@ -20,6 +22,62 @@ export interface TurnCallbacks {
   onTool?(summary: string): void;
   onResult?(result: { text: string; isError: boolean; ms?: number }): void;
   onError?(message: string): void;
+}
+
+/**
+ * Daemon secrets loaded from .env or inherited (the global bridge token).
+ * None of them may reach the agent: it could read them back through any tool.
+ */
+const SECRET_ENV = ["BOT_TOKEN", "TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TBM_IPC_TOKEN"];
+
+/**
+ * Environment of a spawned `claude`: the daemon's, minus its secrets, plus
+ * what the guardrail hook needs (the allowlist and the bridge's own files).
+ */
+export function childEnv(
+  base: NodeJS.ProcessEnv,
+  allowedDirs: readonly string[],
+): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {
+    ...base,
+    TBM_ALLOWED_DIRS: JSON.stringify(allowedDirs),
+    TBM_PROTECTED_DIRS: JSON.stringify(protectedPaths()),
+  };
+  for (const name of SECRET_ENV) delete env[name];
+  return env;
+}
+
+/**
+ * Kill a child and everything it started. On Windows `child.kill()` ends only
+ * the direct process, leaving claude's own children (shells, MCP servers)
+ * running, so the whole tree goes through taskkill. Resolves once done.
+ */
+export function killTree(child: ChildProcess): Promise<void> {
+  if (process.platform !== "win32" || child.pid === undefined) {
+    child.kill();
+    return Promise.resolve();
+  }
+  const taskkill = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+  return new Promise((resolve) => {
+    const killer = spawn(taskkill, ["/PID", String(child.pid), "/T", "/F"], {
+      stdio: "ignore",
+      shell: false,
+      windowsHide: true,
+    });
+    killer.on("error", () => {
+      child.kill();
+      resolve();
+    });
+    killer.on("close", (code) => {
+      if (code !== 0) child.kill();
+      resolve();
+    });
+  });
+}
+
+/** Claude Code's message when `--resume` names a transcript it no longer has. */
+export function conversationMissing(stderr: string): boolean {
+  return /No conversation found with session ID/i.test(stderr);
 }
 
 export class SessionManager {
@@ -52,6 +110,29 @@ export class SessionManager {
       return;
     }
 
+    const lost = await this.spawnTurn(session, prompt, cb);
+    if (!lost) return;
+    // /panic may have arrived while the failed turn ran.
+    if (this.panicked) {
+      cb.onError?.("The bridge is locked (/panic). Send /unlock to resume.");
+      return;
+    }
+    // Claude Code deletes old transcripts (cleanupPeriodDays), after which
+    // `--resume` fails on every turn. Start the session over instead of
+    // failing forever.
+    log.warn({ sessionId: session.id }, "conversation no longer exists, starting a new one");
+    const fresh = this.store.update(session.id, {
+      claudeSessionId: randomUUID(),
+      firstTurnDone: false,
+    });
+    if (fresh) await this.spawnTurn(fresh, prompt, cb);
+  }
+
+  /**
+   * One `claude` process. Returns true, without reporting the failure, when
+   * `--resume` named a conversation Claude Code no longer has.
+   */
+  private async spawnTurn(session: Session, prompt: string, cb: TurnCallbacks): Promise<boolean> {
     const config = this.getConfig();
     const token = this.ipc.registerSession(session.id, {
       chatId: session.chatId,
@@ -69,12 +150,7 @@ export class SessionManager {
       mcpConfigPath,
     });
 
-    // The agent must never see the Telegram bot token; give it only the allowlist.
-    const env: Record<string, string | undefined> = {
-      ...process.env,
-      TBM_ALLOWED_DIRS: JSON.stringify(config.allowedDirs),
-    };
-    delete env.BOT_TOKEN;
+    const env = childEnv(process.env, config.allowedDirs);
 
     audit({ kind: "turn.start", sessionId: session.id, chars: prompt.length });
     this.store.update(session.id, { state: "running", lastActiveAt: new Date().toISOString() });
@@ -92,11 +168,12 @@ export class SessionManager {
     const timeoutMs = config.turnTimeoutMinutes * 60_000;
     const timer = setTimeout(() => {
       log.warn({ sessionId: session.id }, "turn timed out, killing");
-      child.kill();
+      void killTree(child);
     }, timeoutMs);
 
     const splitter = createLineSplitter();
     let sawResult = false;
+    let heldError: Parameters<NonNullable<TurnCallbacks["onResult"]>>[0] | undefined;
 
     const handleLine = (line: string): void => {
       for (const ev of parseStreamLine(line)) {
@@ -104,14 +181,18 @@ export class SessionManager {
           case "tool_use":
             cb.onTool?.(summarizeToolUse(ev));
             break;
-          case "result":
-            sawResult = true;
-            cb.onResult?.({
+          case "result": {
+            const result = {
               text: ev.text,
               isError: ev.isError,
               ...(ev.durationMs !== undefined ? { ms: ev.durationMs } : {}),
-            });
+            };
+            sawResult = true;
+            // An error waits for exit: a failed --resume is only known from stderr.
+            if (result.isError) heldError = result;
+            else cb.onResult?.(result);
             break;
+          }
         }
       }
     };
@@ -131,7 +212,7 @@ export class SessionManager {
     child.stdin?.write(prompt);
     child.stdin?.end();
 
-    await new Promise<void>((resolve) => {
+    return new Promise<boolean>((resolve) => {
       // A failed spawn emits "error" and then "close"; the turn ends exactly once.
       let finished = false;
       const finish = (outcome: { ok: boolean; launched: boolean; error?: string }): void => {
@@ -139,6 +220,7 @@ export class SessionManager {
         finished = true;
         clearTimeout(timer);
         for (const line of splitter.flush()) handleLine(line);
+        const lost = !outcome.ok && session.firstTurnDone && conversationMissing(stderr);
         this.release(session.id, mcpConfigPath);
         this.store.update(session.id, {
           state: "idle",
@@ -147,8 +229,11 @@ export class SessionManager {
           lastActiveAt: new Date().toISOString(),
         });
         audit({ kind: "turn.end", sessionId: session.id, ok: outcome.ok, ms: Date.now() - started });
-        if (outcome.error) cb.onError?.(outcome.error);
-        resolve();
+        if (!lost) {
+          if (heldError) cb.onResult?.(heldError);
+          if (outcome.error) cb.onError?.(outcome.error);
+        }
+        resolve(lost);
       };
 
       child.on("close", (code) => {
@@ -187,7 +272,7 @@ export class SessionManager {
   kill(sessionId: string): void {
     const child = this.children.get(sessionId);
     if (child) {
-      child.kill();
+      void killTree(child);
       this.children.delete(sessionId);
       this.ipc.revokeSession(sessionId);
     }
@@ -197,7 +282,7 @@ export class SessionManager {
   killAll(): number {
     const n = this.children.size;
     for (const [id, child] of this.children) {
-      child.kill();
+      void killTree(child);
       this.ipc.revokeSession(id);
     }
     this.children.clear();

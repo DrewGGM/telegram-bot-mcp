@@ -64,16 +64,69 @@ describe("hook binary (PreToolUse contract)", () => {
     expect(benign.code).toBe(0);
   }, 20_000);
 
-  it("fails closed on garbage input for a write tool, open for a read tool", async () => {
-    // Unparseable payload: no tool name is known, so nothing dangerous is
-    // identified and the call is allowed (Claude Code would not send this).
-    const garbage = await runHook("{not json");
-    expect(garbage.code).toBe(0);
+  it("fails closed on any input it cannot make sense of", async () => {
+    // It only ever runs for Bash/PowerShell/Write/Edit/NotebookEdit, so a
+    // payload it cannot read is a guarded call it cannot vouch for.
+    for (const payload of ["{not json", "", "null", JSON.stringify({ tool_input: {} })]) {
+      const res = await runHook(payload);
+      expect(res.code, payload).toBe(2);
+      expect(res.stderr).toMatch(/blocking defensively/);
+    }
+    // A malformed allowlist is an error too, not an empty list.
+    const bad = await runHook(
+      { tool_name: "Bash", tool_input: { command: "npm test" } },
+      { TBM_ALLOWED_DIRS: "{" },
+    );
+    expect(bad.code).toBe(2);
     // A write tool with an empty allowlist is denied by default.
     const denied = await runHook(
       { tool_name: "Edit", tool_input: { file_path: path.join(allowed, "a.txt") } },
       { TBM_ALLOWED_DIRS: "[]" },
     );
     expect(denied.code).toBe(2);
+  }, 20_000);
+
+  it("protects its own install dir and state dir without TBM_PROTECTED_DIRS", async () => {
+    // Allow the folder that holds the project, as the owner's config does.
+    const projectRoot = path.resolve(import.meta.dirname, "..", "..");
+    const env = {
+      TBM_ALLOWED_DIRS: JSON.stringify([path.dirname(projectRoot), tmpdir()]),
+      TBM_PROTECTED_DIRS: "",
+    };
+    const hook = await runHook(
+      {
+        tool_name: "Write",
+        tool_input: { file_path: path.join(projectRoot, "dist", "security", "hook.js") },
+      },
+      env,
+    );
+    expect(hook.code).toBe(2);
+    expect(hook.stderr).toMatch(/belongs to the bridge/);
+    // vitest points TBM_DATA_DIR at a scratch dir; the hook inherits it.
+    const state = await runHook(
+      {
+        tool_name: "Edit",
+        tool_input: { file_path: path.join(process.env.TBM_DATA_DIR!, "guardrails.json") },
+      },
+      env,
+    );
+    expect(state.code).toBe(2);
+    const sibling = await runHook(
+      {
+        tool_name: "Write",
+        tool_input: { file_path: path.join(path.dirname(projectRoot), "other-project", "x.txt") },
+      },
+      env,
+    );
+    expect(sibling.code).toBe(0);
+  }, 20_000);
+
+  it("adds the daemon's TBM_PROTECTED_DIRS to its own set", async () => {
+    const extra = path.join(allowed, "protected");
+    const res = await runHook(
+      { tool_name: "Write", tool_input: { file_path: path.join(extra, "x.txt") } },
+      { TBM_PROTECTED_DIRS: JSON.stringify([extra]) },
+    );
+    expect(res.code).toBe(2);
   }, 20_000);
 });

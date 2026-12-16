@@ -22,6 +22,8 @@ export type AuthDecision =
   | "allow"
   /** No owner configured yet; a private-chat sender may self-register via /start. */
   | "bootstrap"
+  /** The owner, in a group, while no sessions group is configured: only /setgroup may pass. */
+  | "setup"
   /** Anyone/anything else — drop silently. */
   | "drop";
 
@@ -39,7 +41,10 @@ export function decideAuth(id: Identity, ctx: Pick<Config, "ownerId" | "groupId"
 
   const inOwnerPrivate = isOwnPrivateChat && id.chatId === ctx.ownerId;
   const inGroup = ctx.groupId !== undefined && id.chatId === ctx.groupId;
-  return inOwnerPrivate || inGroup ? "allow" : "drop";
+  if (inOwnerPrivate || inGroup) return "allow";
+  // Registering the sessions group means its update has to get through first.
+  // Group and supergroup chat ids are negative.
+  return ctx.groupId === undefined && id.chatId < 0 ? "setup" : "drop";
 }
 
 /**
@@ -56,11 +61,18 @@ function isOwnershipHandshake(ctx: Context): boolean {
   return ctx.callbackQuery?.data?.startsWith("claim:") === true;
 }
 
+/** Is this the owner's `/setgroup`, sent in a supergroup? Nothing else passes a "setup" decision. */
+function isGroupSetup(ctx: Context): boolean {
+  if (ctx.chat?.type !== "supergroup") return false;
+  return /^\/setgroup(@\w+)?(\s|$)/.test(ctx.message?.text ?? "");
+}
+
 /**
  * grammY middleware enforcing {@link decideAuth}. Must be registered FIRST so no
  * downstream handler ever sees an unauthorized update. A `drop` is completely
- * silent, and `bootstrap` is narrowed to the ownership handshake alone, so a new
- * command can never accidentally be reachable before the bot has an owner.
+ * silent, `bootstrap` is narrowed to the ownership handshake alone, so a new
+ * command can never accidentally be reachable before the bot has an owner, and
+ * `setup` to the owner's /setgroup.
  */
 export function authMiddleware(getConfig: () => Config): MiddlewareFn<Context> {
   return async (ctx, next) => {
@@ -77,6 +89,11 @@ export function authMiddleware(getConfig: () => Config): MiddlewareFn<Context> {
     if (decision === "bootstrap" && !isOwnershipHandshake(ctx)) {
       audit({ kind: "auth.denied", userId, chatId });
       log.warn({ userId, chatId }, "dropped non-handshake update on an unclaimed bot");
+      return; // silent
+    }
+    if (decision === "setup" && !isGroupSetup(ctx)) {
+      audit({ kind: "auth.denied", userId, chatId });
+      log.warn({ userId, chatId }, "dropped group update while no sessions group is configured");
       return; // silent
     }
     return next();
