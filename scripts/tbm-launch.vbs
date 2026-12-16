@@ -1,6 +1,6 @@
-' Launches the daemon supervisor with no visible console window.
-' Dropped into the user's Startup folder by install-windows.ps1 when Scheduled
-' Task registration is unavailable (it needs elevation on some machines).
+' Launches the daemon supervisor with no visible console window. Started at
+' logon by the Scheduled Task, or by the Startup-folder shim install-windows.ps1
+' writes when registering a task needs elevation.
 Dim shell, fso, here
 Set shell = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")

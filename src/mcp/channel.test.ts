@@ -27,23 +27,24 @@ describe("commandLineOptsIn", () => {
     );
   });
 
-  it("accepts the bare name on --channels", () => {
-    expect(commandLineOptsIn("claude --channels telegram-bridge")).toBe(true);
+  const DEV = "--dangerously-load-development-channels";
+
+  it("accepts the bare name, the = form and several values", () => {
+    expect(commandLineOptsIn(`claude ${DEV} telegram-bridge`)).toBe(true);
+    expect(commandLineOptsIn(`claude ${DEV}=server:telegram-bridge`)).toBe(true);
+    expect(commandLineOptsIn(`claude ${DEV} server:other server:telegram-bridge --model opus`)).toBe(true);
   });
 
-  it("accepts the = form and several values", () => {
-    expect(commandLineOptsIn("claude --channels=telegram-bridge")).toBe(true);
-    expect(
-      commandLineOptsIn("claude --channels plugin:fakechat@official server:telegram-bridge --model opus"),
-    ).toBe(true);
+  it("does not count --channels, which cannot load this server", () => {
+    expect(commandLineOptsIn("claude --channels server:telegram-bridge")).toBe(false);
   });
 
   it("stops collecting values at the next option", () => {
-    expect(commandLineOptsIn("claude --channels plugin:x --add-dir telegram-bridge")).toBe(false);
+    expect(commandLineOptsIn(`claude ${DEV} server:x --add-dir telegram-bridge`)).toBe(false);
   });
 
   it("ignores other servers and unrelated command lines", () => {
-    expect(commandLineOptsIn("claude --channels server:other-bridge")).toBe(false);
+    expect(commandLineOptsIn(`claude ${DEV} server:other-bridge`)).toBe(false);
     expect(commandLineOptsIn('claude -p "mention telegram-bridge in the prompt"')).toBe(false);
     expect(commandLineOptsIn('"C:\\Users\\me\\.local\\bin\\claude.exe" --resume abc')).toBe(false);
     expect(commandLineOptsIn("")).toBe(false);
@@ -58,7 +59,7 @@ describe("commandLineOptsIn", () => {
   });
 
   it("matches a custom server name", () => {
-    expect(commandLineOptsIn("claude --channels server:tg", "tg")).toBe(true);
+    expect(commandLineOptsIn(`claude ${DEV} server:tg`, "tg")).toBe(true);
     expect(commandLineOptsIn("claude --channels server:telegram-bridge", "tg")).toBe(false);
   });
 });

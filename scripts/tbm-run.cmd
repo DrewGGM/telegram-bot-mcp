@@ -1,8 +1,7 @@
 @echo off
-REM Supervisor loop for the telegram-bot-mcp daemon.
-REM Used by the Startup-folder installation path (no admin rights required):
-REM if the daemon exits for any reason, wait and restart it. This reproduces the
-REM "restart on failure" behaviour a Scheduled Task would give us.
+REM Supervisor loop for the telegram-bot-mcp daemon, started hidden by
+REM tbm-launch.vbs at logon: it appends the daemon's output to data\daemon.log
+REM and, when the daemon exits with an error, waits 10 s and restarts it.
 setlocal
 cd /d "%~dp0.."
 :loop

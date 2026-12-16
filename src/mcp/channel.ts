@@ -13,8 +13,8 @@ import { readFileSync } from "node:fs";
  *
  *     claude --dangerously-load-development-channels server:telegram-bridge
  *
- * (`--channels` is reserved for Anthropic-allowlisted plugins during the
- * preview.) Notifications sent to a session that did NOT opt in are dropped
+ * (`--channels` only loads allowlisted plugins, never a server like this one,
+ * so it does not count.) Notifications sent to a session that did NOT opt in are dropped
  * silently, with no error returned to the server — so the bridge must know
  * which mode it is in, or a reply could be pushed into the void. Claude Code
  * never tells the server; the one reliable signal is the parent process's own
@@ -23,7 +23,7 @@ import { readFileSync } from "node:fs";
 
 export const SERVER_NAME = "telegram-bridge";
 
-const CHANNEL_FLAGS = new Set(["--channels", "--dangerously-load-development-channels"]);
+const CHANNEL_FLAGS = new Set(["--dangerously-load-development-channels"]);
 
 /** Split a command line into arguments, honouring double and single quotes. */
 export function tokenize(cmdline: string): string[] {
