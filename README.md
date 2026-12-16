@@ -101,22 +101,22 @@ Prefer doing it by hand? See [Manual setup](#manual-setup).
 
 ## Using it from Telegram
 
-| Command                          | Description                                                            |
-| -------------------------------- | ---------------------------------------------------------------------- |
-| `/start`                         | Greet / claim ownership on first run.                                  |
-| `/status`                        | Sessions, connected Claude Code sessions, uptime, config, lock state.  |
-| `/sessions`                      | List daemon sessions and connected desktop sessions (with reply mode). |
-| `/new <folder> [model] [mode]`   | New session in a group topic.                                          |
-| `/kill <id>` · `/info`           | End / inspect a session.                                               |
-| `/model <opus\|sonnet\|haiku>`   | Set the default model.                                                 |
-| `/ls [path]` · `/find <query>`   | Browse and search the allowed folders.                                 |
-| `/get <path>`                    | Send a file to this chat (or topic).                                   |
-| `/config [add\|remove\|timeout]` | Manage the allowlist and the turn timeout (`add` asks to confirm).     |
-| `/setgroup`                      | Register the current forum group for sessions.                         |
-| `/panic` · `/unlock`             | Kill everything and lock / resume.                                     |
-| plain message                    | Talk to the topic's session (group) or the read-only default session.  |
-| send a file                      | Saved into the active session's folder (≤ 20 MB).                      |
-| **reply (swipe) to a message**   | Answer the Claude Code session that sent it.                           |
+| Command                          | Description                                                              |
+| -------------------------------- | ------------------------------------------------------------------------ |
+| `/start` · `/help`               | Greet / claim ownership on first run · list the commands.                |
+| `/status`                        | Sessions, connected Claude Code sessions, uptime, config, lock state.    |
+| `/sessions`                      | List daemon sessions and connected desktop sessions (with reply mode).   |
+| `/new <folder> [model] [mode]`   | New session in a group topic.                                            |
+| `/kill [id]` · `/info`           | End / inspect a session (inside a topic, the id is optional).            |
+| `/model <opus\|sonnet\|haiku>`   | Set the default model.                                                   |
+| `/ls [path]` · `/find <query>`   | Browse (100 entries) and search (50 hits, 6 levels) the allowed folders. |
+| `/get <path>`                    | Send a file to this chat (or topic).                                     |
+| `/config [add\|remove\|timeout]` | Manage the allowlist and the turn timeout (`add` asks to confirm).       |
+| `/setgroup`                      | Register the current forum group for sessions.                           |
+| `/panic` · `/unlock`             | Kill everything and lock / resume.                                       |
+| plain message                    | Talk to the topic's session (group) or the read-only default session.    |
+| send a file or photo             | Saved into the active session's folder (≤ 20 MB), never overwriting.     |
+| **reply (swipe) to a message**   | Answer the Claude Code session that sent it.                             |
 
 **Sessions in topics.** Create a Telegram group, enable Topics, add the bot as admin with _Manage
 topics_, and send `/setgroup` there. `/new Downloads sonnet edit` then creates a session in its own
@@ -296,7 +296,7 @@ restarted on failure.
    confirmations, `/panic`, and a full audit log. _Content the agent reads never gains
    capabilities — only you grant them._ Channel events are built only from your own authenticated
    replies, and permission verdicts only from your button taps.
-7. **Rate limiting** — Caps updates per minute and concurrent sessions.
+7. **Rate limiting** — Caps updates per minute, and how many sessions `/new` may keep awake.
 8. **Fail closed** — The hook exits 2 on any error, and the generated settings set
    `"onFailure": "block"`, so a crashed, missing or timed-out hook blocks the call instead of
    letting it through. `onFailure` needs Claude Code 2.1.295 or later; older versions ignore it.
@@ -339,6 +339,9 @@ guardrail blocks, routed replies and IPC rejections. Findings and accepted limit
 message text). Runtime state lives in `data/` (sessions, audit log, bridge token, logs).
 `TBM_DATA_DIR` and `TBM_CONFIG_PATH` redirect both, which is how the test suite keeps its hands off
 the live daemon's files.
+
+`TBM_LABEL`, set in the environment of a desktop Claude Code session, overrides the label its
+messages carry; otherwise it is the folder name, cut to 40 characters.
 
 ---
 
@@ -384,7 +387,8 @@ docs/         ARCHITECTURE.md · E2E.md · SECURITY-AUDIT.md
 ## Troubleshooting
 
 - **The bot ignores me.** Until ownership is claimed only `/start` works; after that only the
-  owner's id in the owner's chat or the registered group. Check `data/daemon.log`.
+  owner's id in the owner's chat or the registered group. Check `data/daemon.log` (written by
+  `scripts\tbm-run.cmd`, which both auto-start methods use; `npm start` logs to the terminal).
 - **My reply says "queued".** The session is alive but neither waiting nor in channel mode. Start
   Claude Code with `scripts\claude-tg.cmd` (or ask the agent to use `wait_for_reply`).
 - **No channel notice at startup.** Make sure the flag is `--dangerously-load-development-channels

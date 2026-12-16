@@ -39,8 +39,8 @@ try {
   Step 1 "Checking prerequisites"
   $node = (Get-Command node -ErrorAction SilentlyContinue)
   if (-not $node) { throw "Node.js not found. Install Node >= 22.5 and re-run." }
-  $nodeMajor = [int](& node -e "console.log(process.versions.node.split('.')[0])")
-  if ($nodeMajor -lt 22) { throw "Node $nodeMajor is too old; need >= 22.5." }
+  $nodeOk = & node -e "const [a, b] = process.versions.node.split('.').map(Number); console.log(a > 22 || (a === 22 && b >= 5) ? 1 : 0)"
+  if ($nodeOk -ne "1") { throw "Node $(& node -v) is too old; need >= 22.5." }
   Ok "node $(& node -v)"
   if (Get-Command claude -ErrorAction SilentlyContinue) { Ok "claude CLI present" }
   else { Warn "claude CLI not found - the bot can run, but agent sessions will fail until it is installed and logged in." }
@@ -119,7 +119,11 @@ try {
   Step 6 "Registering the bridge for every Claude Code session"
   if ($SkipGlobalMcp) { Warn "skipped by request" }
   elseif (-not (Get-Command claude -ErrorAction SilentlyContinue)) { Warn "claude CLI missing - skipping" }
-  else { node scripts/register-global-mcp.mjs; Ok "registered" }
+  else {
+    node scripts/register-global-mcp.mjs
+    if ($LASTEXITCODE -ne 0) { throw "Registering the bridge failed (exit $LASTEXITCODE)" }
+    Ok "registered"
+  }
 
   # ---- 7. start -------------------------------------------------------------
   Step 7 "Starting the daemon"

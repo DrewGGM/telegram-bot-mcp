@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
-  Install telegram-bot-mcp as a Windows Scheduled Task that starts at logon and
-  restarts on failure (T5.4). Runs in YOUR user session so it uses your existing
-  `claude` login. No admin rights required.
+  Start telegram-bot-mcp at logon (T5.4): a Windows Scheduled Task, or a Startup
+  folder launcher where registering a task needs elevation. Both run the hidden
+  launcher, whose supervisor loop restarts the daemon on failure. Runs in YOUR
+  user session so it uses your existing `claude` login. No admin rights required.
 
 .NOTES
   Run this yourself from an interactive PowerShell — it is NOT invoked by the
@@ -36,15 +37,13 @@ try {
     Write-Warning "No .env found. Copy .env.example to .env and set BOT_TOKEN before the bot will run."
   }
 
-  $node = (Get-Command node).Source
-
-  # 2. Define the scheduled task: at logon, restart every 1 min up to 999 times.
-  $action = New-ScheduledTaskAction -Execute $node -Argument "`"$entry`"" -WorkingDirectory $projectRoot
+  # 2. Define the scheduled task: at logon, start the hidden launcher. tbm-run.cmd
+  #    writes data/daemon.log and restarts the daemon when it crashes.
+  $launcher = Join-Path $projectRoot "scripts\tbm-launch.vbs"
+  $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$launcher`"" -WorkingDirectory $projectRoot
   $trigger = New-ScheduledTaskTrigger -AtLogOn
   $settings = New-ScheduledTaskSettingsSet `
-    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 999 `
-    -ExecutionTimeLimit (New-TimeSpan -Hours 0) -StartWhenAvailable
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
   $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 
   if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {

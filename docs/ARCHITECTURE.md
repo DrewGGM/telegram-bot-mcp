@@ -120,11 +120,11 @@ immediately; long work is `detach()`ed and its failures are logged. This is chea
   agent, because reusing a socket Telegram had already closed surfaced as `write ECONNRESET` on
   anything but tiny requests.
 - **Oversize files** (over 50 MB without the local server, over 2000 MB with it): video is
-  re-encoded with ffmpeg (NVENC when present) to fit, anything else is split with a `copy /b` rejoin
-  line. The original is never modified.
+  re-encoded with ffmpeg (NVENC when present) to fit 50 MB, anything else is split into 50 MB parts
+  with a `copy /b` rejoin line. The original is never modified.
 - **Captions** over 1024 characters go out as a separate message; the file keeps a short label.
-- **Honest results.** A refused or failed send returns `ok: false` to the agent and is audited; it is
-  never reported as sent.
+- **Honest results.** A refused or failed send returns `ok: false` to the agent and is never
+  reported as sent; a refusal by the allowlist is also audited.
 
 ## Deliberate deviations from the blueprint
 

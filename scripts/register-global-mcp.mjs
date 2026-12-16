@@ -76,10 +76,16 @@ if (dryRun) {
   process.exit(0);
 }
 
+// `claude mcp add` refuses a name that exists; drop the old entry so re-running
+// setup (a new token, a moved folder) replaces it. A missing entry is fine.
+runClaude(["mcp", "remove", "telegram-bridge", "-s", "user"], "ignore");
 const res = runClaude(commandArgs(token));
 if (res.error || res.status !== 0) {
   if (res.error) console.error(`\n${res.error.message}`);
-  console.error("\nRegistration failed. You can run the command above manually (with the real token).");
+  console.error(
+    "\nRegistration failed, and any previous registration was already removed." +
+      " Run the command above manually (with the real token).",
+  );
   process.exit(res.status || 1);
 }
 console.log("\n✅ Registered. Any Claude Code session can now reach you on Telegram.");
@@ -97,11 +103,11 @@ function displayArg(a) {
  * is quoted for cmd.exe — and refused if it holds a character cmd would still
  * interpret inside quotes.
  */
-function runClaude(args) {
-  if (process.platform !== "win32") return spawnSync("claude", args, { stdio: "inherit" });
+function runClaude(args, stdio = "inherit") {
+  if (process.platform !== "win32") return spawnSync("claude", args, { stdio });
   const found = findOnPath("claude", [".exe", ".cmd", ".bat"]);
   if (!found) return { error: new Error("`claude` was not found on PATH."), status: 1 };
-  if (/\.exe$/i.test(found)) return spawnSync(found, args, { stdio: "inherit" });
+  if (/\.exe$/i.test(found)) return spawnSync(found, args, { stdio });
   const all = [found, ...args];
   if (all.some((a) => /["%^!]/.test(a))) {
     return {
@@ -109,7 +115,7 @@ function runClaude(args) {
       status: 1,
     };
   }
-  return spawnSync(all.map((a) => `"${a}"`).join(" "), { stdio: "inherit", shell: true });
+  return spawnSync(all.map((a) => `"${a}"`).join(" "), { stdio, shell: true });
 }
 
 function findOnPath(name, extensions) {

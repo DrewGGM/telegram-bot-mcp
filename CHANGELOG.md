@@ -4,7 +4,7 @@ All notable changes to this project are documented here. This repository doubles
 as the public build report — each milestone from the design blueprint is landed
 and validated below.
 
-## [Unreleased]
+## [0.4.0] — 2026-12-16
 
 ### Fixed
 
@@ -15,7 +15,14 @@ and validated below.
 - `/setgroup` never worked: every group update was dropped while no group was set.
 - 400/403 answers from Telegram were retried three times.
 - `/config` was rejected by Telegram when a folder path contained `_`.
-- `register-global-mcp --dry-run` created files and printed the token.
+- `register-global-mcp --dry-run` created files and printed the token. Re-running it (or
+  `setup.ps1`) now replaces the registration instead of failing, and `setup.ps1` stops when it
+  fails instead of printing "registered".
+- `setup.ps1` accepted Node 22.0–22.4; it now requires 22.5 as documented.
+- The Scheduled Task ran `node` directly and kept no log; it now starts the same hidden launcher as
+  the Startup-folder install, so `data/daemon.log` is always written.
+- A session started with `--channels server:telegram-bridge` was reported as live although Claude
+  Code never loads a server that way; only the development flag counts now.
 
 ### Security
 

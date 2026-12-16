@@ -1,6 +1,6 @@
 {
   "name": "telegram-bot-mcp",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Telegram ↔ Claude Code bridge: control your PC's agent sessions and files from Telegram, get notified by any Claude Code session and reply into it, with hard security guardrails.",
   "license": "MIT",
   "author": "Andrew Garcia",
@@ -47,7 +47,7 @@
     "setup": "pwsh -File scripts/setup.ps1"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "dotenv": "^16.4.5",
     "grammy": "^1.30.0",
     "pino": "^9.5.0",

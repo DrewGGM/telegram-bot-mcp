@@ -20,7 +20,19 @@ channel mode is interactive-only).
 | Two-way reply, live           | `npm run smoke:reply`                              | You swipe-reply in Telegram and the reply returns to THAT session through the wait tool.                                                                                                                    |
 | Live boot                     | `TBM_SMOKE_EXIT_MS=6000 npm run start:dev`         | The daemon connects to Telegram (long polling) and shuts down cleanly.                                                                                                                                      |
 
-### Latest automated results (2026-10-26, v0.3.1)
+### Latest automated results (2026-12-16, v0.4.0)
+
+- ✅ 343/343 tests in 26 files; typecheck, lint and format clean; coverage 96.3 % statements /
+  90.7 % branches on the gated set. `knip`, `npm audit` (0) and `gitleaks` (tree and history) clean.
+- ✅ Live smoke tests against a real `claude`: guardrails 5/5 (with the protected paths and
+  `onFailure: block` in place), turn pipeline 2/2, MCP tools in a live agent 3/3, desktop bridge
+  3/3 against the running daemon.
+- ✅ A default session whose transcript Claude Code had deleted: the turn logged "conversation no
+  longer exists", started a new one and answered.
+- Not re-run in this release: `smoke:reply` and channel mode, which need a swipe-reply from the
+  phone; the results below are from v0.3.1.
+
+### Earlier results (2026-10-26, v0.3.1)
 
 - ✅ 277/277 tests in 23 files; typecheck (with unused-code checks), lint and format clean;
   coverage 96.2 % statements / 89.9 % branches on the gated set.
